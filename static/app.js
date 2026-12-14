@@ -624,6 +624,401 @@ async function renderCurrentRoute() {
 }
 
 // ==================== 1. HOME ====================
+let homeAlertsSeq = 0;
+
+const DYE_ALERT_TYPE_LABELS = {
+  high_loss: "超耗待理赔",
+  overdue: "长期未完工",
+  marked_issue: "异常标记",
+};
+
+const INV_ALERT_TYPE_LABELS = {
+  negative_stock: "负库存",
+  pending_shortage: "待发欠料",
+  low_stock: "低库存",
+  stagnant_stock: "长期积压",
+};
+
+function alertSeverityTagClass(severity, fallback = "tag-warn") {
+  if (severity === "high" || severity === "critical") return "tag-danger";
+  if (severity === "medium") return "tag-warn";
+  if (severity === "low") return "tag-navy";
+  return fallback;
+}
+
+function fmtAlertTime(iso) {
+  if (!iso) return "";
+  return String(iso).replace("T", " ").slice(0, 16);
+}
+
+window.navigateFromAlert = function (route, filter = {}) {
+  const targetRoute = ROUTE_TITLES[route] ? route : "home";
+  const f = filter && typeof filter === "object" ? filter : {};
+  if (targetRoute === "dye-lots") {
+    app.subState.lotStatus = typeof f.lotStatus === "string" ? f.lotStatus : "";
+  } else if (targetRoute === "sales") {
+    app.subState.salesStatus = typeof f.salesStatus === "string" ? f.salesStatus : "";
+  } else if (targetRoute === "recon-customers") {
+    app.subState.custMode = "ledger";
+    app.subState.custBalFilter = "unpaid";
+  } else if (targetRoute === "recon-payables") {
+    app.subState.payMode = "ledger";
+    app.subState.payFilter = "";
+    app.subState.payBalFilter = "unpaid";
+  } else if (targetRoute === "inv-warehouses" && f.warehouse_id) {
+    app.subState.selectedWarehouseId = Number(f.warehouse_id) || null;
+  }
+  goRoute(targetRoute);
+};
+
+function buildAlertActionAttrs(route, filter = {}) {
+  const attrs = [`data-alert-route="${esc(route || "")}"`];
+  if (filter && typeof filter === "object") {
+    if (filter.lotStatus !== undefined && filter.lotStatus !== null) {
+      attrs.push(`data-alert-lot-status="${esc(filter.lotStatus)}"`);
+    }
+    if (filter.salesStatus !== undefined && filter.salesStatus !== null) {
+      attrs.push(`data-alert-sales-status="${esc(filter.salesStatus)}"`);
+    }
+    if (filter.warehouse_id !== undefined && filter.warehouse_id !== null) {
+      attrs.push(`data-alert-warehouse-id="${esc(filter.warehouse_id)}"`);
+    }
+  }
+  return attrs.join(" ");
+}
+
+function renderHomeAlertsLoadingHtml() {
+  return `
+    <div class="card alerts-card alerts-loading">
+      <div class="card-head alerts-card-head">
+        <div class="alerts-head-left">
+          <span class="alerts-icon alerts-icon-muted" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>
+          </span>
+          <h3>经营异常预警</h3>
+          <span class="tag tag-gray">检测中…</span>
+        </div>
+      </div>
+      <div class="alerts-state-body">
+        <span class="alerts-spinner" aria-hidden="true"></span>
+        <span>正在汇总染缸损耗与工期、往来账款及库存风险…</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeAlertsErrorHtml(errMsg) {
+  return `
+    <div class="card alerts-card alerts-error">
+      <div class="card-head alerts-card-head">
+        <div class="alerts-head-left">
+          <span class="alerts-icon alerts-icon-warn" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </span>
+          <h3>经营异常预警</h3>
+          <span class="tag tag-warn">暂不可用</span>
+        </div>
+        <button type="button" class="btn btn-xs btn-outline" data-alert-refresh="1">重试</button>
+      </div>
+      <div class="alerts-state-body">
+        <span>预警数据暂时无法加载，不影响下方经营总览使用。</span>
+        ${errMsg ? `<span class="muted">(${esc(errMsg)})</span>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderHomeAlertsDataHtml(data) {
+  const summary = data && data.summary ? data.summary : {};
+  const dye = data && data.dye_alerts ? data.dye_alerts : {};
+  const recon = data && data.reconciliation_alerts ? data.reconciliation_alerts : {};
+  const inv = data && data.inventory_alerts ? data.inventory_alerts : {};
+
+  const dyeItems = Array.isArray(dye.items) ? dye.items : [];
+  const topRecv = Array.isArray(recon.top_receivables) ? recon.top_receivables.slice(0, 3) : [];
+  const topPay = Array.isArray(recon.top_payables) ? recon.top_payables.slice(0, 3) : [];
+  const invItems = Array.isArray(inv.items) ? inv.items : [];
+
+  const dyeCount = Number(summary.dye_count ?? dye.count ?? dyeItems.length ?? 0);
+  const reconCount = Number(
+    summary.reconciliation_count ??
+    recon.count ??
+    (Number(recon.receivable_count || 0) + Number(recon.payable_count || 0))
+  );
+  const invCount = Number(summary.inventory_count ?? inv.count ?? invItems.length ?? 0);
+  const totalCount = Number(data && data.total_count !== undefined ? data.total_count : (dyeCount + reconCount + invCount));
+  const hasAlerts = Boolean(data && data.has_alerts !== undefined ? data.has_alerts : totalCount > 0) && totalCount > 0;
+  const genTime = fmtAlertTime(data && data.generated_at);
+
+  const dyeRoute = dye.target_route || "dye-lots";
+  const reconRoute = (Number(recon.receivable_count || 0) === 0 && Number(recon.payable_count || 0) > 0)
+    ? "recon-payables"
+    : (recon.target_route || "recon-customers");
+  const invRoute = inv.target_route || "inv-overview";
+
+  if (!hasAlerts) {
+    return `
+      <div class="card alerts-card alerts-ok">
+        <div class="card-head alerts-card-head">
+          <div class="alerts-head-left">
+            <span class="alerts-icon alerts-icon-ok" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            </span>
+            <h3>经营异常预警</h3>
+            <span class="tag tag-ok">全部正常 · 0 项异常</span>
+          </div>
+          <div class="alerts-head-right">
+            ${genTime ? `<span class="muted">更新于 ${esc(genTime)}</span>` : ""}
+            <button type="button" class="btn btn-xs btn-outline" data-alert-refresh="1">刷新</button>
+          </div>
+        </div>
+        <div class="alerts-ok-banner">
+          <div class="alerts-ok-copy">
+            <div class="alerts-ok-title">经营状态正常，暂无异常预警</div>
+            <div class="alerts-ok-sub">染缸损耗与工期、往来应收应付及库存风险均在正常范围内</div>
+          </div>
+          <div class="alerts-ok-links">
+            <button type="button" class="btn btn-xs btn-outline" ${buildAlertActionAttrs(dyeRoute)}>染厂工序</button>
+            <button type="button" class="btn btn-xs btn-outline" ${buildAlertActionAttrs(reconRoute)}>往来对账</button>
+            <button type="button" class="btn btn-xs btn-outline" ${buildAlertActionAttrs(invRoute)}>库存总览</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  const hasHigh =
+    dyeItems.some((x) => x.severity === "high" || x.alert_type === "high_loss") ||
+    invItems.some((x) => x.severity === "high" || x.alert_type === "negative_stock" || x.alert_type === "pending_shortage");
+
+  const dyeSubTags = [];
+  if (Number(dye.high_loss_count || 0) > 0) dyeSubTags.push(`超耗 ${Number(dye.high_loss_count)}`);
+  if (Number(dye.overdue_count || 0) > 0) dyeSubTags.push(`超期 ${Number(dye.overdue_count)}`);
+  if (Number(dye.marked_issue_count || 0) > 0) dyeSubTags.push(`异常标记 ${Number(dye.marked_issue_count)}`);
+
+  const invSubTags = [];
+  if (Number(inv.negative_stock_count || 0) > 0) invSubTags.push(`负库存 ${Number(inv.negative_stock_count)}`);
+  if (Number(inv.pending_shortage_count || 0) > 0) invSubTags.push(`待发欠料 ${Number(inv.pending_shortage_count)}`);
+  if (Number(inv.low_stock_count || 0) > 0) invSubTags.push(`低库存 ${Number(inv.low_stock_count)}`);
+  if (Number(inv.stagnant_stock_count || 0) > 0) invSubTags.push(`积压 ${Number(inv.stagnant_stock_count)}`);
+
+  const dyeMaxShow = 4;
+  const invMaxShow = 4;
+
+  const dyeListHtml = dyeCount === 0
+    ? `<div class="alert-col-ok">染缸损耗与工期均正常</div>`
+    : `
+      <div class="alert-item-list">
+        ${dyeItems.slice(0, dyeMaxShow).map((item) => {
+          const typeLabel = DYE_ALERT_TYPE_LABELS[item.alert_type] || "染缸异常";
+          const tagCls = alertSeverityTagClass(item.severity, "tag-danger");
+          const itemRoute = item.target_route || dyeRoute;
+          return `
+            <button type="button" class="alert-item" ${buildAlertActionAttrs(itemRoute, item.target_filter)}>
+              <div class="alert-item-top">
+                <div class="alert-item-main">
+                  <code>${esc(item.lot_no || "-")}</code>
+                  <span class="alert-item-title">${esc(item.fabric_name || "-")}${item.color ? ` · ${esc(item.color)}` : ""}</span>
+                </div>
+                <span class="tag ${tagCls}">${esc(typeLabel)}</span>
+              </div>
+              <div class="alert-item-desc">
+                ${esc(item.reason || "")}${item.dye_house_name ? ` · ${esc(item.dye_house_name)}` : ""}
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+      ${dyeItems.length > dyeMaxShow ? `
+        <button type="button" class="alert-more-btn" ${buildAlertActionAttrs(dyeRoute)}>
+          查看全部 ${dyeCount} 项染缸异常 →
+        </button>
+      ` : ""}
+    `;
+
+  const reconListHtml = reconCount === 0
+    ? `<div class="alert-col-ok">应收应付账款均已结清</div>`
+    : `
+      <div class="alert-recon-section">
+        <button type="button" class="alert-subhead" ${buildAlertActionAttrs("recon-customers")}>
+          <span>未结应收 Top 3（${Number(recon.receivable_count || 0)} 家）</span>
+          <span class="text-orange num">¥${fmtMoney(recon.receivable_total || 0)} →</span>
+        </button>
+        ${topRecv.length ? `
+          <div class="alert-item-list">
+            ${topRecv.map((item) => `
+              <button type="button" class="alert-item alert-item-compact" ${buildAlertActionAttrs(item.target_route || "recon-customers", item.target_filter)}>
+                <div class="alert-item-main">
+                  <span class="alert-item-title">${esc(item.partner_name || "-")}</span>
+                  <span class="muted">${esc(item.salesperson || item.sub_type || "")}${item.order_count ? ` · ${Number(item.order_count)}单` : ""}</span>
+                </div>
+                <strong class="alert-amount text-orange num">¥${fmtMoney(item.unpaid_amount)}</strong>
+              </button>
+            `).join("")}
+          </div>
+        ` : `<div class="alert-sub-empty">暂无未结应收</div>`}
+      </div>
+      <div class="alert-recon-section">
+        <button type="button" class="alert-subhead" ${buildAlertActionAttrs("recon-payables")}>
+          <span>未结应付 Top 3（${Number(recon.payable_count || 0)} 家）</span>
+          <span class="text-rose num">¥${fmtMoney(recon.payable_total || 0)} →</span>
+        </button>
+        ${topPay.length ? `
+          <div class="alert-item-list">
+            ${topPay.map((item) => `
+              <button type="button" class="alert-item alert-item-compact" ${buildAlertActionAttrs(item.target_route || "recon-payables", item.target_filter)}>
+                <div class="alert-item-main">
+                  <span class="alert-item-title">${esc(item.partner_name || "-")}</span>
+                  <span class="tag ${item.category === "processor" ? "tag-warn" : "tag-navy"}">${esc(item.sub_type || "往来")}</span>
+                </div>
+                <strong class="alert-amount text-rose num">¥${fmtMoney(item.unpaid_amount)}</strong>
+              </button>
+            `).join("")}
+          </div>
+        ` : `<div class="alert-sub-empty">暂无未结应付</div>`}
+      </div>
+    `;
+
+  const invTagCls = (Number(inv.negative_stock_count || 0) > 0 || Number(inv.pending_shortage_count || 0) > 0)
+    ? "tag-danger"
+    : invCount > 0 ? "tag-warn" : "tag-ok";
+
+  const invListHtml = invCount === 0
+    ? `<div class="alert-col-ok">白坯与成品库存均正常</div>`
+    : `
+      <div class="alert-item-list">
+        ${invItems.slice(0, invMaxShow).map((item) => {
+          const typeLabel = INV_ALERT_TYPE_LABELS[item.alert_type] || "库存风险";
+          const tagCls = alertSeverityTagClass(item.severity, "tag-warn");
+          const itemRoute = item.target_route || invRoute;
+          return `
+            <button type="button" class="alert-item" ${buildAlertActionAttrs(itemRoute, item.target_filter)}>
+              <div class="alert-item-top">
+                <div class="alert-item-main">
+                  ${item.ref_no ? `<code>${esc(item.ref_no)}</code>` : ""}
+                  <span class="alert-item-title">${esc(item.fabric_name || "-")}${item.color ? ` · ${esc(item.color)}` : ""}</span>
+                </div>
+                <span class="tag ${tagCls}">${esc(typeLabel)}</span>
+              </div>
+              <div class="alert-item-desc">
+                ${esc(item.reason || "")}${item.warehouse_name ? ` · ${esc(item.warehouse_name)}` : ""}
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+      ${invItems.length > invMaxShow ? `
+        <button type="button" class="alert-more-btn" ${buildAlertActionAttrs(invRoute)}>
+          查看全部 ${invCount} 项库存风险 →
+        </button>
+      ` : ""}
+    `;
+
+  return `
+    <div class="card alerts-card alerts-active">
+      <div class="card-head alerts-card-head">
+        <div class="alerts-head-left">
+          <span class="alerts-icon ${hasHigh ? "alerts-icon-danger" : "alerts-icon-warn"}" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+          </span>
+          <h3>经营异常预警</h3>
+          <span class="tag ${hasHigh ? "tag-danger" : "tag-warn"}">共 ${totalCount} 项预警</span>
+          <div class="alerts-summary-pills">
+            <span class="alerts-pill">染缸 ${dyeCount}</span>
+            <span class="alerts-pill">往来 ${reconCount}</span>
+            <span class="alerts-pill">库存 ${invCount}</span>
+          </div>
+        </div>
+        <div class="alerts-head-right">
+          ${genTime ? `<span class="muted">更新于 ${esc(genTime)}</span>` : ""}
+          <button type="button" class="btn btn-xs btn-outline" data-alert-refresh="1">刷新</button>
+        </div>
+      </div>
+
+      <div class="alerts-grid">
+        <section class="alert-col">
+          <button type="button" class="alert-col-head" ${buildAlertActionAttrs(dyeRoute)}>
+            <div class="alert-col-title-row">
+              <span class="alert-col-title">染缸异常</span>
+              <span class="tag ${dyeCount > 0 ? "tag-danger" : "tag-ok"}">${dyeCount} 项</span>
+            </div>
+            <span class="alert-col-arrow">→</span>
+          </button>
+          ${dyeSubTags.length ? `<div class="alert-col-meta">${esc(dyeSubTags.join(" · "))}</div>` : ""}
+          <div class="alert-col-body">${dyeListHtml}</div>
+        </section>
+
+        <section class="alert-col">
+          <button type="button" class="alert-col-head" ${buildAlertActionAttrs(reconRoute)}>
+            <div class="alert-col-title-row">
+              <span class="alert-col-title">往来账款提醒</span>
+              <span class="tag ${reconCount > 0 ? "tag-warn" : "tag-ok"}">${reconCount} 家</span>
+            </div>
+            <span class="alert-col-arrow">→</span>
+          </button>
+          ${reconCount > 0 ? `<div class="alert-col-meta">应收 ${Number(recon.receivable_count || 0)} 家 · 应付 ${Number(recon.payable_count || 0)} 家</div>` : ""}
+          <div class="alert-col-body">${reconListHtml}</div>
+        </section>
+
+        <section class="alert-col">
+          <button type="button" class="alert-col-head" ${buildAlertActionAttrs(invRoute)}>
+            <div class="alert-col-title-row">
+              <span class="alert-col-title">库存 / 欠料风险</span>
+              <span class="tag ${invTagCls}">${invCount} 项</span>
+            </div>
+            <span class="alert-col-arrow">→</span>
+          </button>
+          ${invSubTags.length ? `<div class="alert-col-meta">${esc(invSubTags.join(" · "))}</div>` : ""}
+          <div class="alert-col-body">${invListHtml}</div>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
+function bindHomeAlertsEvents(slot) {
+  if (!slot || slot.dataset.bound === "1") return;
+  slot.dataset.bound = "1";
+  slot.addEventListener("click", (e) => {
+    const refreshBtn = e.target.closest("[data-alert-refresh]");
+    if (refreshBtn) {
+      loadHomeAlerts(slot);
+      return;
+    }
+    const navBtn = e.target.closest("[data-alert-route]");
+    if (!navBtn) return;
+    const route = navBtn.dataset.alertRoute || "";
+    if (!route) return;
+    const filter = {};
+    if ("alertLotStatus" in navBtn.dataset) filter.lotStatus = navBtn.dataset.alertLotStatus;
+    if ("alertSalesStatus" in navBtn.dataset) filter.salesStatus = navBtn.dataset.alertSalesStatus;
+    if ("alertWarehouseId" in navBtn.dataset) filter.warehouse_id = navBtn.dataset.alertWarehouseId;
+    navigateFromAlert(route, filter);
+  });
+}
+
+async function loadHomeAlerts(slot, prefetchedResultPromise = null) {
+  if (!slot) return;
+  bindHomeAlertsEvents(slot);
+  const seq = ++homeAlertsSeq;
+  if (!prefetchedResultPromise) {
+    slot.innerHTML = renderHomeAlertsLoadingHtml();
+  }
+  const result = prefetchedResultPromise
+    ? await prefetchedResultPromise
+    : await api("/api/alerts/summary").then(
+        (data) => ({ ok: true, data }),
+        (err) => ({ ok: false, err })
+      );
+  if (seq !== homeAlertsSeq || app.route !== "home" || !slot.isConnected) return;
+  if (result.ok) {
+    slot.innerHTML = renderHomeAlertsDataHtml(result.data);
+  } else {
+    const msg = result.err && result.err.message ? result.err.message : "请求失败";
+    slot.innerHTML = renderHomeAlertsErrorHtml(msg);
+  }
+}
+
 function renderOrderStockMatch(o) {
   const ready = Number(o.avail_ready_m || 0);
   const shortM = Number(o.shortage_m || 0);
@@ -641,6 +1036,10 @@ function renderOrderStockMatch(o) {
 }
 
 async function renderHome(el) {
+  const alertsPromise = api("/api/alerts/summary").then(
+    (data) => ({ ok: true, data }),
+    (err) => ({ ok: false, err })
+  );
   const d = await api("/api/dashboard" + qsPeriod());
   const k = d.kpis;
   const hideProfit = app.user.role === "仓管";
@@ -650,6 +1049,8 @@ async function renderHome(el) {
   const pInv = Math.max(0, 100 - pRecv - pPay);
 
   el.innerHTML = `
+    <div id="homeAlertsCard">${renderHomeAlertsLoadingHtml()}</div>
+
     <div class="kpi-strip cols-6">
       <div class="kpi-cell accent-navy">
         <div class="kpi-label">账期销售额</div>
@@ -864,6 +1265,8 @@ async function renderHome(el) {
       </div>
     </div>
   `;
+
+  loadHomeAlerts(el.querySelector("#homeAlertsCard"), alertsPromise);
 }
 
 // ==================== 2. SALES ====================
