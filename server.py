@@ -829,6 +829,546 @@ def build_partner_statement(conn, partner_name: str, partner_type: str, year="",
     }
 
 
+ALERTS_THRESHOLDS = {
+    "dye_loss_rate_pct": 20.0,
+    "dye_overdue_days": 14,
+    "grey_low_stock_meters": 500.0,
+    "finished_low_stock_meters": 300.0,
+    "stagnant_stock_days": 90,
+    "reconciliation_top_n": 3,
+}
+
+
+def _days_since(date_str: str, ref_date) -> int:
+    raw = str(date_str or "").strip()[:10]
+    if len(raw) < 10:
+        return 0
+    try:
+        d = datetime.strptime(raw, "%Y-%m-%d").date()
+        return max(0, (ref_date - d).days)
+    except ValueError:
+        return 0
+
+
+def build_alerts_summary(conn):
+    """Read-only aggregation of dye-lot, reconciliation, and inventory/shortage alerts."""
+    today_date = datetime.now().date()
+    t = ALERTS_THRESHOLDS
+    sev_rank = {"high": 3, "medium": 2, "low": 1}
+
+    # 1. Dye lot alerts (high loss / marked issue / overdue in-production)
+    all_lots = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT dl.id, dl.lot_no, dl.fabric_name, dl.color, dl.dye_house_name,
+                   dl.throw_date, dl.dye_finish_date, dl.finish_date,
+                   dl.grey_meters, dl.finished_meters, dl.finish_output_meters,
+                   dl.sold_meters, dl.stock_meters, dl.loss_rate, dl.finish_loss_rate,
+                   dl.claim_amount, dl.status, dl.is_issue, dl.issue_note,
+                   COALESCE(w.name, '') AS warehouse_name, COALESCE(w.type, '') AS warehouse_type
+            FROM dye_lots dl
+            LEFT JOIN warehouses w ON w.id = dl.warehouse_id
+            ORDER BY dl.id DESC
+            """
+        ).fetchall()
+    ]
+    unfinished_fs_map = {
+        r["dye_lot_id"]: (r["latest_send_date"] or "")
+        for r in conn.execute(
+            """
+            SELECT dye_lot_id, MAX(send_date) AS latest_send_date
+            FROM finishing_steps
+            WHERE status = '后整中'
+            GROUP BY dye_lot_id
+            """
+        ).fetchall()
+    }
+
+    dye_items = []
+    high_loss_count = 0
+    overdue_count = 0
+    marked_issue_count = 0
+
+    for dl in all_lots:
+        fin_m = round(float(dl.get("finished_meters") or 0), 2)
+        grey_m = round(float(dl.get("grey_meters") or 0), 2)
+        loss_rate = round(float(dl.get("loss_rate") or 0), 1)
+        claim_amount = round(float(dl.get("claim_amount") or 0), 2)
+        is_issue = int(dl.get("is_issue") or 0)
+        status = (dl.get("status") or "").strip()
+
+        is_high_loss = loss_rate >= t["dye_loss_rate_pct"] and claim_amount <= 0.01
+        is_marked_issue = is_issue == 1
+        overdue_days = 0
+        is_overdue = False
+        if status in ("在制", "后整中"):
+            ref_str = (unfinished_fs_map.get(dl["id"]) or dl.get("throw_date")) if status == "后整中" else dl.get("throw_date")
+            days = _days_since(ref_str, today_date)
+            if days >= t["dye_overdue_days"]:
+                is_overdue = True
+                overdue_days = days
+
+        if not (is_high_loss or is_marked_issue or is_overdue):
+            continue
+
+        reasons = []
+        if is_high_loss:
+            high_loss_count += 1
+            reasons.append(f"染色损耗率 {loss_rate:.1f}%（≥{t['dye_loss_rate_pct']:.0f}%）待理赔")
+        if is_marked_issue:
+            marked_issue_count += 1
+            note = (dl.get("issue_note") or "").strip()
+            reasons.append(f"异常标记：{note}" if note else "已标记异常缸号")
+        if is_overdue:
+            overdue_count += 1
+            reasons.append(f"{status}已超 {overdue_days} 天未完工")
+
+        if is_high_loss:
+            alert_type = "high_loss"
+            target_route = "dye-lots"
+            target_filter = {"lotStatus": "__overloss__"}
+        elif is_marked_issue:
+            alert_type = "marked_issue"
+            target_route = "dye-lots"
+            target_filter = {"lotStatus": ""}
+        else:
+            alert_type = "overdue"
+            if status == "后整中":
+                target_route = "finish-lots"
+                target_filter = {}
+            else:
+                target_route = "dye-lots"
+                target_filter = {"lotStatus": "在制"}
+
+        severity = "high" if (is_high_loss or is_marked_issue or overdue_days >= 30) else "medium"
+        dye_items.append(
+            {
+                "id": int(dl["id"]),
+                "lot_no": dl.get("lot_no") or "",
+                "fabric_name": dl.get("fabric_name") or "",
+                "color": dl.get("color") or "",
+                "dye_house_name": dl.get("dye_house_name") or "",
+                "warehouse_name": dl.get("warehouse_name") or "",
+                "status": status,
+                "alert_type": alert_type,
+                "severity": severity,
+                "loss_rate": loss_rate,
+                "overdue_days": int(overdue_days),
+                "throw_date": dl.get("throw_date") or "",
+                "grey_meters": grey_m,
+                "finished_meters": fin_m,
+                "reason": "；".join(reasons),
+                "reasons": reasons,
+                "target_route": target_route,
+                "target_filter": target_filter,
+            }
+        )
+
+    dye_items.sort(key=lambda x: (-sev_rank[x["severity"]], -x["loss_rate"], -x["overdue_days"], -x["id"]))
+
+    # 2. Reconciliation alerts (reuse existing reconciliation builders, top 3 receivable & payable)
+    top_n = t["reconciliation_top_n"]
+    cust_recon = build_customer_reconciliation(conn)
+    pay_recon = build_payable_reconciliation(conn)
+
+    unpaid_cust = [c for c in cust_recon if float(c.get("unpaid_amount") or 0) > 0.01]
+    unpaid_cust.sort(key=lambda x: (-float(x["unpaid_amount"]), x.get("partner_name") or ""))
+    unpaid_pay = [p for p in pay_recon if float(p.get("unpaid_amount") or 0) > 0.01]
+    unpaid_pay.sort(key=lambda x: (-float(x["unpaid_amount"]), x.get("partner_name") or ""))
+
+    top_receivables = [
+        {
+            "partner_name": c.get("partner_name") or "",
+            "partner_type": "customer",
+            "category": "customer",
+            "sub_type": c.get("sub_type") or "公司",
+            "salesperson": c.get("salesperson") or "",
+            "unpaid_amount": round(float(c.get("unpaid_amount") or 0), 2),
+            "total_amount": round(float(c.get("total_amount") or 0), 2),
+            "paid_amount": round(float(c.get("paid_amount") or 0), 2),
+            "order_count": int(c.get("order_count") or 0),
+            "latest_date": c.get("latest_date") or "",
+            "target_route": "recon-customers",
+            "target_filter": {"partner_name": c.get("partner_name") or "", "partner_type": "customer"},
+        }
+        for c in unpaid_cust[:top_n]
+    ]
+    top_payables = [
+        {
+            "partner_name": p.get("partner_name") or "",
+            "partner_type": "payable",
+            "category": p.get("category") or "supplier",
+            "sub_type": p.get("sub_type") or "白坯",
+            "unpaid_amount": round(float(p.get("unpaid_amount") or 0), 2),
+            "total_amount": round(float(p.get("total_amount") or 0), 2),
+            "paid_amount": round(float(p.get("paid_amount") or 0), 2),
+            "order_count": int(p.get("order_count") or 0),
+            "latest_date": p.get("latest_date") or "",
+            "target_route": "recon-payables",
+            "target_filter": {"partner_name": p.get("partner_name") or "", "partner_type": "payable"},
+        }
+        for p in unpaid_pay[:top_n]
+    ]
+
+    receivable_count = len(unpaid_cust)
+    receivable_total = round(sum(float(c["unpaid_amount"]) for c in unpaid_cust), 2)
+    payable_count = len(unpaid_pay)
+    payable_total = round(sum(float(p["unpaid_amount"]) for p in unpaid_pay), 2)
+    recon_count = receivable_count + payable_count
+
+    # 3. Inventory & shortage alerts (negative stock / pending shortage / low stock / stagnant stock)
+    grey_rows = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT gp.id, gp.bill_no, gp.date, gp.fabric_name, gp.supplier_name,
+                   gp.meters, gp.used_meters, gp.unit_price, gp.warehouse_id,
+                   COALESCE(w.name, '') AS warehouse_name, COALESCE(w.type, '') AS warehouse_type
+            FROM grey_purchases gp
+            LEFT JOIN warehouses w ON w.id = gp.warehouse_id
+            WHERE gp.category = '白坯'
+            ORDER BY gp.date ASC, gp.id ASC
+            """
+        ).fetchall()
+    ]
+
+    inv_items = []
+    neg_grey_ids = set()
+    neg_lot_ids = set()
+    handled_lot_ids = set()
+    low_grey_fabrics = set()
+
+    # 3a. Negative stock / over-allocation
+    grey_by_fabric = {}
+    for gp in grey_rows:
+        rem = round(float(gp.get("meters") or 0) - float(gp.get("used_meters") or 0), 2)
+        gp["_rem"] = rem
+        fn = (gp.get("fabric_name") or "").strip()
+        if rem < -0.01:
+            neg_grey_ids.add(gp["id"])
+            age_days = _days_since(gp.get("date"), today_date)
+            reason = f"白坯超领负库存 {rem} 米"
+            inv_items.append(
+                {
+                    "id": int(gp["id"]),
+                    "ref_no": gp.get("bill_no") or "",
+                    "item_type": "白坯",
+                    "fabric_name": fn,
+                    "color": "",
+                    "warehouse_name": gp.get("warehouse_name") or "",
+                    "alert_type": "negative_stock",
+                    "severity": "high",
+                    "stock_meters": rem,
+                    "shortage_meters": round(abs(rem), 2),
+                    "age_days": int(age_days),
+                    "reason": reason,
+                    "reasons": [reason],
+                    "target_route": "grey-stock",
+                    "target_filter": {},
+                }
+            )
+        if fn:
+            grp = grey_by_fabric.setdefault(fn, {"total_rem": 0.0, "active_batches": [], "has_neg": False})
+            grp["total_rem"] = round(grp["total_rem"] + rem, 2)
+            if rem > 0.01:
+                grp["active_batches"].append(gp)
+            elif rem < -0.01:
+                grp["has_neg"] = True
+
+    for dl in all_lots:
+        stock_m = round(float(dl.get("stock_meters") or 0), 2)
+        sold_m = round(float(dl.get("sold_meters") or 0), 2)
+        fin_out = float(dl.get("finish_output_meters") or 0)
+        fin_m = float(dl.get("finished_meters") or 0)
+        grey_m = float(dl.get("grey_meters") or 0)
+        eff_m = fin_out if fin_out > 0.01 else (fin_m if fin_m > 0.01 else grey_m)
+        oversold_diff = round(eff_m - sold_m, 2)
+        if stock_m < -0.01 or oversold_diff < -0.01:
+            neg_lot_ids.add(dl["id"])
+            neg_val = stock_m if stock_m < -0.01 else oversold_diff
+            ref_date = dl.get("finish_date") or dl.get("dye_finish_date") or dl.get("throw_date")
+            age_days = _days_since(ref_date, today_date)
+            reason = f"成品负库存/超卖 {neg_val} 米"
+            inv_items.append(
+                {
+                    "id": int(dl["id"]),
+                    "ref_no": dl.get("lot_no") or "",
+                    "item_type": "缸货",
+                    "fabric_name": dl.get("fabric_name") or "",
+                    "color": dl.get("color") or "",
+                    "warehouse_name": dl.get("warehouse_name") or "",
+                    "alert_type": "negative_stock",
+                    "severity": "high",
+                    "stock_meters": neg_val,
+                    "shortage_meters": round(abs(neg_val), 2),
+                    "age_days": int(age_days),
+                    "reason": reason,
+                    "reasons": [reason],
+                    "target_route": "inv-overview",
+                    "target_filter": {},
+                }
+            )
+
+    # 3b. Pending sales order shortage (reuse enrich_pending_shortage)
+    pending_orders = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT id, bill_no, date, customer_name, salesperson_name, unit, total_qty, total_meters, total_amount FROM sales_orders WHERE status = '待发货' ORDER BY date ASC, id ASC"
+        ).fetchall()
+    ]
+    if pending_orders:
+        p_ids = [po["id"] for po in pending_orders]
+        ph = ",".join("?" for _ in p_ids)
+        p_items = [
+            dict(x)
+            for x in conn.execute(
+                f"SELECT id, order_id, fabric_name, color, quantity, unit, meters FROM sales_items WHERE order_id IN ({ph}) ORDER BY id",
+                p_ids,
+            ).fetchall()
+        ]
+        by_po = {}
+        for it in p_items:
+            by_po.setdefault(it["order_id"], []).append(it)
+        for po in pending_orders:
+            po["items"] = by_po.get(po["id"], [])
+            po["status"] = "待发货"
+        enrich_pending_shortage(conn, pending_orders)
+
+        for po in pending_orders:
+            short_m = round(float(po.get("shortage_m") or 0), 2)
+            if short_m <= 0.01:
+                continue
+            ready_m = round(float(po.get("avail_ready_m") or 0), 2)
+            fab_names = []
+            colors = []
+            for it in po.get("items") or []:
+                fn = (it.get("fabric_name") or "").strip()
+                cl = (it.get("color") or "").strip()
+                if fn and fn not in fab_names:
+                    fab_names.append(fn)
+                if cl and cl not in colors:
+                    colors.append(cl)
+            age_days = _days_since(po.get("date"), today_date)
+            cust = po.get("customer_name") or ""
+            reason = f"客户 {cust} 待发货缺口 {short_m} 米（现货 {ready_m} 米）"
+            inv_items.append(
+                {
+                    "id": int(po["id"]),
+                    "ref_no": po.get("bill_no") or "",
+                    "item_type": "待发货订单",
+                    "fabric_name": " / ".join(fab_names),
+                    "color": " / ".join(colors),
+                    "warehouse_name": "",
+                    "alert_type": "pending_shortage",
+                    "severity": "high",
+                    "stock_meters": ready_m,
+                    "shortage_meters": short_m,
+                    "age_days": int(age_days),
+                    "reason": reason,
+                    "reasons": [reason],
+                    "target_route": "sales",
+                    "target_filter": {"salesStatus": "待发货"},
+                }
+            )
+
+    # 3c. Low stock (white-grey by fabric & on-sale finished lots)
+    for fn, grp in sorted(grey_by_fabric.items()):
+        total_rem = grp["total_rem"]
+        if grp["has_neg"] or not grp["active_batches"]:
+            continue
+        if 0.01 < total_rem < t["grey_low_stock_meters"]:
+            low_grey_fabrics.add(fn)
+            first_gp = grp["active_batches"][0]
+            age_days = _days_since(first_gp.get("date"), today_date)
+            reasons = [f"白坯总余量偏低，仅剩 {total_rem} 米（低于 {int(t['grey_low_stock_meters'])} 米）"]
+            if age_days >= t["stagnant_stock_days"]:
+                reasons.append(f"最早批次已在库 {age_days} 天")
+            inv_items.append(
+                {
+                    "id": int(first_gp["id"]),
+                    "ref_no": first_gp.get("bill_no") or "",
+                    "item_type": "白坯",
+                    "fabric_name": fn,
+                    "color": "",
+                    "warehouse_name": first_gp.get("warehouse_name") or "",
+                    "alert_type": "low_stock",
+                    "severity": "medium",
+                    "stock_meters": total_rem,
+                    "shortage_meters": 0.0,
+                    "age_days": int(age_days),
+                    "reason": "；".join(reasons),
+                    "reasons": reasons,
+                    "target_route": "grey-stock",
+                    "target_filter": {},
+                }
+            )
+
+    for dl in all_lots:
+        if dl["id"] in neg_lot_ids:
+            continue
+        status = (dl.get("status") or "").strip()
+        stock_m = round(float(dl.get("stock_meters") or 0), 2)
+        if status != "在售" or stock_m <= 0.01:
+            continue
+        ref_date = dl.get("finish_date") or dl.get("dye_finish_date") or dl.get("throw_date")
+        age_days = _days_since(ref_date, today_date)
+        wh_type = (dl.get("warehouse_type") or "").strip()
+        route = "inv-warehouses" if wh_type and wh_type != "主库" else "inv-overview"
+        if stock_m < t["finished_low_stock_meters"]:
+            handled_lot_ids.add(dl["id"])
+            reasons = [f"成品余布偏低，仅剩 {stock_m} 米（低于 {int(t['finished_low_stock_meters'])} 米）"]
+            if age_days >= t["stagnant_stock_days"]:
+                reasons.append(f"在库已积压 {age_days} 天")
+            inv_items.append(
+                {
+                    "id": int(dl["id"]),
+                    "ref_no": dl.get("lot_no") or "",
+                    "item_type": "缸货",
+                    "fabric_name": dl.get("fabric_name") or "",
+                    "color": dl.get("color") or "",
+                    "warehouse_name": dl.get("warehouse_name") or "",
+                    "alert_type": "low_stock",
+                    "severity": "medium",
+                    "stock_meters": stock_m,
+                    "shortage_meters": 0.0,
+                    "age_days": int(age_days),
+                    "reason": "；".join(reasons),
+                    "reasons": reasons,
+                    "target_route": route,
+                    "target_filter": {},
+                }
+            )
+
+    # 3d. Stagnant stock (aged >= stagnant_stock_days with remaining stock)
+    for gp in grey_rows:
+        if gp["id"] in neg_grey_ids:
+            continue
+        fn = (gp.get("fabric_name") or "").strip()
+        if fn in low_grey_fabrics:
+            continue
+        rem = gp["_rem"]
+        if rem <= 0.01:
+            continue
+        age_days = _days_since(gp.get("date"), today_date)
+        if age_days >= t["stagnant_stock_days"]:
+            reason = f"白坯在库已积压 {age_days} 天（剩余 {rem} 米）"
+            inv_items.append(
+                {
+                    "id": int(gp["id"]),
+                    "ref_no": gp.get("bill_no") or "",
+                    "item_type": "白坯",
+                    "fabric_name": fn,
+                    "color": "",
+                    "warehouse_name": gp.get("warehouse_name") or "",
+                    "alert_type": "stagnant_stock",
+                    "severity": "low",
+                    "stock_meters": rem,
+                    "shortage_meters": 0.0,
+                    "age_days": int(age_days),
+                    "reason": reason,
+                    "reasons": [reason],
+                    "target_route": "grey-stock",
+                    "target_filter": {},
+                }
+            )
+
+    for dl in all_lots:
+        if dl["id"] in neg_lot_ids or dl["id"] in handled_lot_ids:
+            continue
+        status = (dl.get("status") or "").strip()
+        stock_m = round(float(dl.get("stock_meters") or 0), 2)
+        if status != "在售" or stock_m <= 0.01:
+            continue
+        ref_date = dl.get("finish_date") or dl.get("dye_finish_date") or dl.get("throw_date")
+        age_days = _days_since(ref_date, today_date)
+        if age_days >= t["stagnant_stock_days"]:
+            wh_type = (dl.get("warehouse_type") or "").strip()
+            wh_name = dl.get("warehouse_name") or ""
+            wh_note = f"（滞留{wh_name}）" if wh_type in ("染厂仓", "后整仓", "加工厂临时库") and wh_name else ""
+            route = "inv-warehouses" if wh_type and wh_type != "主库" else "inv-overview"
+            reason = f"成品在库已积压 {age_days} 天，余 {stock_m} 米{wh_note}"
+            inv_items.append(
+                {
+                    "id": int(dl["id"]),
+                    "ref_no": dl.get("lot_no") or "",
+                    "item_type": "缸货",
+                    "fabric_name": dl.get("fabric_name") or "",
+                    "color": dl.get("color") or "",
+                    "warehouse_name": wh_name,
+                    "alert_type": "stagnant_stock",
+                    "severity": "low",
+                    "stock_meters": stock_m,
+                    "shortage_meters": 0.0,
+                    "age_days": int(age_days),
+                    "reason": reason,
+                    "reasons": [reason],
+                    "target_route": route,
+                    "target_filter": {},
+                }
+            )
+
+    inv_type_rank = {"negative_stock": 4, "pending_shortage": 3, "low_stock": 2, "stagnant_stock": 1}
+    inv_items.sort(
+        key=lambda x: (
+            -sev_rank[x["severity"]],
+            -inv_type_rank[x["alert_type"]],
+            -x["shortage_meters"],
+            -x["age_days"],
+            x["stock_meters"],
+            x["id"],
+        )
+    )
+
+    negative_stock_count = sum(1 for x in inv_items if x["alert_type"] == "negative_stock")
+    pending_shortage_count = sum(1 for x in inv_items if x["alert_type"] == "pending_shortage")
+    low_stock_count = sum(1 for x in inv_items if x["alert_type"] == "low_stock")
+    stagnant_stock_count = sum(1 for x in inv_items if x["alert_type"] == "stagnant_stock")
+
+    dye_count = len(dye_items)
+    inventory_count = len(inv_items)
+    total_count = dye_count + recon_count + inventory_count
+
+    return {
+        "generated_at": now_str(),
+        "has_alerts": total_count > 0,
+        "total_count": total_count,
+        "summary": {
+            "dye_count": dye_count,
+            "reconciliation_count": recon_count,
+            "inventory_count": inventory_count,
+        },
+        "thresholds": dict(t),
+        "dye_alerts": {
+            "count": dye_count,
+            "high_loss_count": high_loss_count,
+            "overdue_count": overdue_count,
+            "marked_issue_count": marked_issue_count,
+            "target_route": "dye-lots",
+            "items": dye_items,
+        },
+        "reconciliation_alerts": {
+            "count": recon_count,
+            "receivable_count": receivable_count,
+            "receivable_total": receivable_total,
+            "payable_count": payable_count,
+            "payable_total": payable_total,
+            "target_route": "recon-customers",
+            "top_receivables": top_receivables,
+            "top_payables": top_payables,
+        },
+        "inventory_alerts": {
+            "count": inventory_count,
+            "negative_stock_count": negative_stock_count,
+            "pending_shortage_count": pending_shortage_count,
+            "low_stock_count": low_stock_count,
+            "stagnant_stock_count": stagnant_stock_count,
+            "target_route": "inv-overview",
+            "items": inv_items,
+        },
+    }
+
+
 class LedgerHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=STATIC_DIR, **kwargs)
@@ -1128,6 +1668,9 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         "pipeline_lots": pipeline_lots,
                     }
                 )
+
+            if path == "/api/alerts/summary":
+                return self._send_json(build_alerts_summary(conn))
 
             if path == "/api/process-overview":
                 gp_tot = conn.execute(
