@@ -1,0 +1,15 @@
+# SQLite databases (keep local ledger data untouched by Git)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS & unrelated assets
+.DS_Store
+miniature_cafe/

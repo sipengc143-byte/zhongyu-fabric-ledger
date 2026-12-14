@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>众裕纺织财务系统 · 采购·投坯·库存·应收应付</title>
+  <link rel="stylesheet" href="/styles.css?v=15" />
+</head>
+<body>
+  <!-- ==================== LOGIN SCREEN ==================== -->
+  <div id="loginScreen" class="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo-badge lg">织</div>
+        <h1>众裕纺织财务系统</h1>
+        <div class="login-sub">FABRIC LEDGER · 采购 · 投坯损耗 · 库存 · 往来对账</div>
+      </div>
+      <div class="login-divider"></div>
+      <form id="loginForm">
+        <div class="form-row">
+          <label>账号</label>
+          <input type="text" name="username" required placeholder="请输入账号" autocomplete="username" />
+        </div>
+        <div class="form-row">
+          <label>密码</label>
+          <input type="password" name="password" required placeholder="请输入密码" autocomplete="current-password" />
+        </div>
+        <div id="loginError" class="form-error hidden"></div>
+        <button type="submit" class="btn btn-navy btn-block">登 录</button>
+      </form>
+      <div class="login-hint">
+        本系统仅限授权人员使用 · 账务数据请妥善保管
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== APP SHELL ==================== -->
+  <div id="appShell" class="app-shell hidden">
+    <!-- Left Sidebar (macOS Frosted Translucent) -->
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="logo-badge">织</div>
+        <div>
+          <div class="sb-title">众裕纺织财务</div>
+          <div class="sb-sub">精准核算 · 往来清晰</div>
+        </div>
+      </div>
+      <nav class="sidebar-nav" id="sidebarNav">
+        <button class="sb-item active" data-route="home">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span>首页总览</span>
+        </button>
+        <button class="sb-item" data-route="sales">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M8 13h8"/><path d="M8 17h5"/></svg>
+          <span>销售出库</span>
+        </button>
+        <button class="sb-item" data-route="purchases">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2 3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"/><path d="M3 6h18"/><path d="M16 10a4 4 0 0 1-8 0"/></svg>
+          <span>采购入库</span>
+        </button>
+
+        <div class="sb-group-label">生产工序</div>
+        <button class="sb-item sb-sub-item" data-route="process-overview">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="19" cy="12" r="2.5"/><path d="M7.5 12h2M14.5 12h2"/></svg>
+          <span>工序总览</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="grey-stock">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.27 6.96 12 12.01l8.73-5.05"/><path d="M12 22.08V12"/></svg>
+          <span>白坯库存</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="dye-lots">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
+          <span>染厂工序</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="finish-lots">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <span>后整工序</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="transfers">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          <span>调拨记录</span>
+        </button>
+
+        <div class="sb-group-label">库存系统</div>
+        <button class="sb-item sb-sub-item" data-route="inv-overview">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          <span>库存总览</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="inv-warehouses">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21h18"/><path d="M5 21V7l7-4 7 4v14"/><path d="M9 21v-6h6v6"/></svg>
+          <span>仓库库存</span>
+        </button>
+
+        <div class="sb-group-label">往来应收应付</div>
+        <button class="sb-item sb-sub-item" data-route="recon-customers">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>客户往来</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="recon-payables">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/></svg>
+          <span>供应商 / 加工厂</span>
+        </button>
+
+        <div class="sb-group-label" data-hide-role="仓管">报表与提成</div>
+        <button class="sb-item sb-sub-item" data-route="report-profit" data-hide-role="仓管">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+          <span>业务利润 & 提成</span>
+        </button>
+        <button class="sb-item sb-sub-item" data-route="report-monthly" data-hide-role="仓管">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+          <span>月度趋势</span>
+        </button>
+
+        <div class="sb-group-label">系统</div>
+        <button class="sb-item sb-sub-item" data-route="settings">
+          <svg class="sb-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z"/></svg>
+          <span>设置与档案</span>
+        </button>
+      </nav>
+
+      <!-- Bottom User Footer (macOS style) -->
+      <div class="sb-user-footer">
+        <div class="sb-user-info">
+          <span class="avatar" id="userAvatar">A</span>
+          <div style="min-width:0">
+            <div class="user-name" id="userDisplayName">老板</div>
+            <div class="role-badge" id="userRoleBadge">老板</div>
+          </div>
+        </div>
+        <div class="sb-user-actions">
+          <button class="link-btn" id="btnChangePwd">改密码</button>
+          <button class="link-btn" id="btnLogout">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="period-bar">
+            <span class="period-label">账期</span>
+            <select id="globalYear" class="input-xs">
+              <option value="">全部年份</option>
+              <option value="2026">2026年</option>
+              <option value="2025">2025年</option>
+            </select>
+            <select id="globalMonth" class="input-xs">
+              <option value="">全年</option>
+              <option value="01">1月</option><option value="02">2月</option>
+              <option value="03">3月</option><option value="04">4月</option>
+              <option value="05">5月</option><option value="06">6月</option>
+              <option value="07">7月</option><option value="08">8月</option>
+              <option value="09">9月</option><option value="10">10月</option>
+              <option value="11">11月</option><option value="12">12月</option>
+            </select>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <div class="popover-wrap">
+            <button class="btn btn-sm btn-outline" id="btnTopMore" title="更多操作">···</button>
+            <div class="popover-menu hidden" id="topMoreMenu">
+              <button class="popover-item" id="btnRefresh">刷新数据</button>
+              <button class="popover-item" onclick="closePopovers();window.print()">打印当前页</button>
+              <a class="popover-item" href="/api/backup" onclick="closePopovers()">备份数据库</a>
+            </div>
+          </div>
+          <button class="btn btn-sm btn-navy" id="btnOpenSaleModal" data-hide-role="仓管">＋ 开销售单</button>
+        </div>
+      </header>
+
+      <div class="page-shell">
+        <div class="page-title-bar">
+          <h1 id="pageBreadcrumb" class="page-main-title">首页总览</h1>
+        </div>
+        <main id="pageContent" class="page-content"></main>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL CONTAINER ==================== -->
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalDialog" class="modal"></div>
+  </div>
+
+  <!-- ==================== APPLE CONFIRM SHEET ==================== -->
+  <div id="confirmBackdrop" class="modal-backdrop hidden" style="z-index:75">
+    <div class="confirm-sheet">
+      <div class="confirm-title" id="confirmTitle">确认操作</div>
+      <div class="confirm-msg" id="confirmMsg"></div>
+      <div class="confirm-actions">
+        <button type="button" class="btn btn-outline" id="confirmCancel">取消</button>
+        <button type="button" class="btn btn-destructive" id="confirmOk">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== PRINT PREVIEW OVERLAY ==================== -->
+  <div id="previewBackdrop" class="modal-backdrop hidden" style="z-index:82">
+    <div id="previewDialog" class="modal modal-xl"></div>
+  </div>
+
+  <!-- Datalists -->
+  <datalist id="dlFabrics"></datalist>
+  <datalist id="dlCustomers"></datalist>
+  <datalist id="dlSuppliers"></datalist>
+  <datalist id="dlDyeHouses"></datalist>
+  <datalist id="dlFinishHouses"></datalist>
+  <datalist id="dlSalespersons"></datalist>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js?v=40"></script>
+</body>
+</html>
