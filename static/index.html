@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>众裕纺织财务系统 · 采购·投坯·库存·应收应付</title>
-  <link rel="stylesheet" href="/styles.css?v=15" />
+  <link rel="stylesheet" href="/styles.css?v=16" />
 </head>
 <body>
   <!-- ==================== LOGIN SCREEN ==================== -->
@@ -165,6 +165,10 @@
               <a class="popover-item" href="/api/backup" onclick="closePopovers()">备份数据库</a>
             </div>
           </div>
+          <button class="btn btn-sm btn-agent-trigger" id="btnOpenAgentDrawer" title="打开账务 Agent 助手">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>
+            <span>账务助手</span>
+          </button>
           <button class="btn btn-sm btn-navy" id="btnOpenSaleModal" data-hide-role="仓管">＋ 开销售单</button>
         </div>
       </header>
@@ -208,7 +212,45 @@
   <datalist id="dlFinishHouses"></datalist>
   <datalist id="dlSalespersons"></datalist>
 
+  <!-- ==================== AGENT ASSISTANT DRAWER ==================== -->
+  <div id="agentDrawerBackdrop" class="agent-drawer-backdrop hidden"></div>
+  <aside id="agentDrawer" class="agent-drawer hidden" aria-label="账务 Agent 助手">
+    <div class="agent-drawer-head">
+      <div class="agent-head-main">
+        <div class="agent-head-title-row">
+          <span class="agent-head-badge">AI</span>
+          <h3>账务 Agent 助手</h3>
+          <span class="tag tag-ok agent-ro-tag">只读安全</span>
+        </div>
+        <button type="button" class="agent-model-pill" id="agentModelPill" title="查看或配置大模型">
+          正在读取模型配置...
+        </button>
+      </div>
+      <div class="agent-head-actions">
+        <button type="button" class="btn btn-xs btn-outline" id="btnAgentHistory" title="查看历史对话">历史</button>
+        <button type="button" class="btn btn-xs btn-outline" id="btnAgentNewChat" title="开启新对话">＋ 新对话</button>
+        <button type="button" class="link-btn agent-close-btn" id="btnCloseAgentDrawer" title="关闭">✕</button>
+      </div>
+    </div>
+
+    <div id="agentHistoryPanel" class="agent-history-panel hidden"></div>
+
+    <div id="agentMessages" class="agent-messages"></div>
+
+    <form id="agentComposer" class="agent-composer">
+      <div class="agent-composer-meta">
+        <span id="agentPeriodChip" class="agent-period-chip">当前账期：全部时间</span>
+        <span class="muted">Enter 发送 · Shift+Enter 换行</span>
+      </div>
+      <div class="agent-input-row">
+        <textarea id="agentInput" rows="2" placeholder="问我任何账务问题，如：今天有什么预警？谁欠我们钱最多？"></textarea>
+        <button type="submit" class="btn btn-navy agent-send-btn" id="btnAgentSend">发送</button>
+      </div>
+    </form>
+  </aside>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=40"></script>
+  <script src="/app.js?v=41"></script>
+  <script src="/agent.js?v=1"></script>
 </body>
 </html>

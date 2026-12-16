@@ -27,10 +27,34 @@ from db import (
     to_meters,
     today_str,
 )
+from agent import (
+    delete_user_session,
+    get_agent_config,
+    get_session_messages,
+    init_agent_db,
+    list_user_sessions,
+    run_agent_chat,
+    save_agent_config,
+    test_llm_connection,
+)
+from agent.llm import LLMError
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8899"))
+AGENT_LLM_CALLER = None  # 仅供自动化测试注入 Mock LLM，生产环境为 None
+
+
+def _agent_services():
+    """向 Agent 工具箱注入现有权威只读口径函数，保证 100% 复用原系统算法。"""
+    return {
+        "build_alerts_summary": build_alerts_summary,
+        "build_customer_reconciliation": build_customer_reconciliation,
+        "build_payable_reconciliation": build_payable_reconciliation,
+        "build_partner_statement": build_partner_statement,
+        "period_filter": period_filter,
+        "enrich_pending_shortage": enrich_pending_shortage,
+    }
 
 
 def gen_split_lot_no(conn, base_lot_no: str) -> str:
@@ -2136,6 +2160,32 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 self.wfile.write(raw)
                 return
 
+            if path == "/api/agent/config":
+                cfg = get_agent_config(include_secret=False)
+                if user["role"] != "老板":
+                    return self._send_json(
+                        {
+                            "provider": cfg["provider"],
+                            "provider_label": cfg["provider_label"],
+                            "model": cfg["model"],
+                            "has_api_key": cfg["has_api_key"],
+                            "can_edit": False,
+                        }
+                    )
+                cfg["can_edit"] = True
+                return self._send_json(cfg)
+
+            if path == "/api/agent/sessions":
+                return self._send_json({"sessions": list_user_sessions(user["id"])})
+
+            if path.startswith("/api/agent/sessions/"):
+                sid = path.split("/api/agent/sessions/", 1)[1].strip("/")
+                if not sid or "/" in sid:
+                    return self._send_json({"error": "无效会话 ID"}, 400)
+                return self._send_json(
+                    {"session_id": sid, "messages": get_session_messages(sid, user["id"])}
+                )
+
             return self._send_json({"error": "Not found"}, 404)
         except Exception as e:
             return self._send_json({"error": str(e)}, 500)
@@ -3193,6 +3243,56 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 conn.commit()
                 return self._send_json({"ok": True})
 
+            if path == "/api/agent/chat":
+                msg_text = (body.get("message") or "").strip()
+                if not msg_text:
+                    return self._send_json({"error": "请输入想查询的问题"}, 400)
+                sid = (body.get("session_id") or "").strip()
+                q_year = str(body.get("year") or "").strip()
+                q_month = str(body.get("month") or "").strip()
+                # 为 Agent 单独开启只读账本连接（SQLite 内核级禁止任何写操作）
+                ro_conn = get_conn()
+                try:
+                    ro_conn.execute("PRAGMA query_only = ON")
+                    res = run_agent_chat(
+                        conn=ro_conn,
+                        user=user,
+                        message=msg_text,
+                        services=_agent_services(),
+                        session_id=sid,
+                        year=q_year,
+                        month=q_month,
+                        llm_caller=AGENT_LLM_CALLER,
+                    )
+                    return self._send_json(res)
+                finally:
+                    ro_conn.close()
+
+            if path == "/api/agent/test":
+                if user["role"] != "老板":
+                    return self._send_json({"error": "仅老板可测试或修改大模型配置"}, 403)
+                saved = get_agent_config(include_secret=True)
+                test_cfg = dict(saved)
+                if body.get("provider"):
+                    test_cfg["provider"] = str(body["provider"]).strip().lower()
+                if body.get("base_url") is not None:
+                    test_cfg["base_url"] = str(body["base_url"]).strip()
+                if body.get("model") is not None:
+                    test_cfg["model"] = str(body["model"]).strip()
+                if body.get("api_key"):
+                    test_cfg["api_key"] = str(body["api_key"]).strip()
+                elif body.get("clear_api_key"):
+                    test_cfg["api_key"] = ""
+                if body.get("timeout_sec"):
+                    try:
+                        test_cfg["timeout_sec"] = int(body["timeout_sec"])
+                    except (TypeError, ValueError):
+                        pass
+                try:
+                    return self._send_json(test_llm_connection(test_cfg))
+                except LLMError as e:
+                    return self._send_json({"ok": False, "error": str(e)})
+
             return self._send_json({"error": "Not found"}, 404)
         except Exception as e:
             return self._send_json({"error": str(e)}, 400)
@@ -3209,6 +3309,13 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 return
             body = self._read_json()
             parts = path.strip("/").split("/")
+
+            if path == "/api/agent/config":
+                if user["role"] != "老板":
+                    return self._send_json({"error": "仅老板可修改大模型配置"}, 403)
+                updated = save_agent_config(body, updated_by=user["display_name"])
+                updated["can_edit"] = True
+                return self._send_json(updated)
 
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "purchases":
                 gp_id = int(parts[2])
@@ -3616,6 +3723,16 @@ class LedgerHandler(SimpleHTTPRequestHandler):
         path = parsed.path
         conn = get_conn()
         try:
+            if path.startswith("/api/agent/sessions/"):
+                user = self._require_auth(conn)
+                if not user:
+                    return
+                sid = path.split("/api/agent/sessions/", 1)[1].strip("/")
+                if not sid or "/" in sid:
+                    return self._send_json({"error": "无效会话 ID"}, 400)
+                deleted = delete_user_session(sid, user["id"])
+                return self._send_json({"ok": True, "deleted": deleted})
+
             user = self._require_auth(conn, allowed_roles=["老板"])
             if not user:
                 return
@@ -3713,6 +3830,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
 
 def run():
     init_db()
+    init_agent_db()
     ThreadingHTTPServer.allow_reuse_address = True
     server = ThreadingHTTPServer((HOST, PORT), LedgerHandler)
     print(f"布料账务系统已启动: http://{HOST}:{PORT}")

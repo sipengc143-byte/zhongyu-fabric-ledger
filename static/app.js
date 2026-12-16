@@ -552,6 +552,7 @@ window.openManagePartnersModal = function () {
 function showLogin() {
   document.getElementById("appShell").classList.add("hidden");
   document.getElementById("loginScreen").classList.remove("hidden");
+  if (window.resetAgentDrawer) window.resetAgentDrawer();
 }
 function showApp() {
   document.getElementById("loginScreen").classList.add("hidden");
@@ -563,6 +564,7 @@ function showApp() {
     const hiddenRoles = el.dataset.hideRole.split(",");
     el.classList.toggle("hidden", hiddenRoles.includes(app.user.role));
   });
+  if (window.onAgentUserChanged) window.onAgentUserChanged();
 }
 
 async function loadMeta() {
@@ -4893,8 +4895,11 @@ async function renderSettings(el) {
   const tab = app.subState.settingsTab;
   const isBoss = app.user.role === "老板";
   let users = [];
+  let agentCfg = null;
   if (isBoss && tab === "users") {
     users = (await api("/api/users")).users;
+  } else if (isBoss && tab === "agent_ai") {
+    agentCfg = await api("/api/agent/config");
   }
 
   let bodyHtml = "";
@@ -4934,6 +4939,8 @@ async function renderSettings(el) {
       <table class="data-table"><thead><tr><th>加工厂</th><th>工艺</th><th>规格</th><th class="num">参考单价</th><th>操作</th></tr></thead><tbody>
         ${app.meta.process_prices.map((p) => `<tr><td>${esc(p.partner_name || "通用")}</td><td><strong>${esc(p.process_name)}</strong></td><td class="muted">${esc(p.spec)}</td><td class="num">${p.unit_price} 元/${esc(p.unit)}</td><td>${isBoss ? `<button class="btn btn-xs btn-danger" onclick="delSetting('/api/settings/process-prices/${p.id}')">删</button>` : ""}</td></tr>`).join("")}
       </tbody></table>`;
+  } else if (tab === "agent_ai" && isBoss) {
+    bodyHtml = window.renderAgentSettingsHtml ? window.renderAgentSettingsHtml(agentCfg) : "<div class='card-body muted'>账务助手配置模块未加载</div>";
   } else if (tab === "users" && isBoss) {
     bodyHtml = `
       <form class="inline-form-bar" onsubmit="saveSetting(event,'/api/settings/users')">
@@ -4975,13 +4982,16 @@ async function renderSettings(el) {
             ["partners_processor", "加工厂(染/后整)"],
             ["fabrics", "品名"],
             ["prices", "工艺单价"],
-            ...(isBoss ? [["users", "账号与权限"]] : []),
+            ...(isBoss ? [["users", "账号与权限"], ["agent_ai", "账务助手模型"]] : []),
           ].map(([k, lbl]) => `<button class="seg-tab ${tab === k ? "active" : ""}" onclick="app.subState.settingsTab='${k}';renderCurrentRoute()">${lbl}</button>`).join("")}
         </div>
       </div>
       <div class="table-wrap">${bodyHtml}</div>
     </div>
   `;
+  if (tab === "agent_ai" && isBoss && agentCfg && window.bindAgentSettingsEvents) {
+    window.bindAgentSettingsEvents(agentCfg);
+  }
 }
 window.saveSetting = async function (e, url) {
   e.preventDefault();
