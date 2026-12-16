@@ -411,10 +411,10 @@ def demo_chat_completion(
             continue
 
         if tname == "get_alerts_summary":
-            tot = res.get("total_alerts", 0)
-            dye = res.get("dye_lots") or {}
-            rec = res.get("reconciliation") or {}
-            inv = res.get("inventory") or {}
+            tot = res.get("total_count", 0)
+            dye = res.get("dye_alerts") or {}
+            rec = res.get("reconciliation_alerts") or {}
+            inv = res.get("inventory_alerts") or {}
             lines = [f"### 经营预警总览（共 **{tot}** 项）"]
             if dye.get("count"):
                 lines.append(
@@ -431,18 +431,28 @@ def demo_chat_completion(
             if top_ar:
                 ar_str = "；".join(f"{r['partner_name']} {_fmt_money(r['unpaid_amount'])}" for r in top_ar[:3])
                 lines.append(
-                    f"- **应收欠款 Top3（总未收 {_fmt_money(rec.get('total_unpaid_receivable'))}）**：{ar_str}"
+                    f"- **应收欠款 Top3（总未收 {_fmt_money(rec.get('receivable_total'))}，共 {rec.get('receivable_count', len(top_ar))} 家）**：{ar_str}"
                 )
+            else:
+                lines.append("- **应收欠款**：暂无未结应收。")
             top_ap = rec.get("top_payables") or []
             if top_ap:
                 ap_str = "；".join(f"{r['partner_name']} {_fmt_money(r['unpaid_amount'])}" for r in top_ap[:3])
                 lines.append(
-                    f"- **应付未结 Top3（总未付 {_fmt_money(rec.get('total_unpaid_payable'))}）**：{ap_str}"
+                    f"- **应付未结 Top3（总未付 {_fmt_money(rec.get('payable_total'))}，共 {rec.get('payable_count', len(top_ap))} 家）**：{ap_str}"
                 )
+            else:
+                lines.append("- **应付未结**：暂无未结应付。")
             if inv.get("count"):
                 lines.append(
-                    f"- **库存/欠料提醒（{inv['count']} 项）**：待发欠料 {inv.get('pending_shortage_count', 0)} 项、低库存 {inv.get('low_stock_count', 0)} 项、积压 {inv.get('stagnant_stock_count', 0)} 项。"
+                    f"- **库存/欠料提醒（{inv['count']} 项）**：负库存 {inv.get('negative_stock_count', 0)} 项、待发欠料 {inv.get('pending_shortage_count', 0)} 项、低库存 {inv.get('low_stock_count', 0)} 项、积压 {inv.get('stagnant_stock_count', 0)} 项。"
                 )
+                for it in (inv.get("items") or [])[:3]:
+                    lines.append(
+                        f"  - `{it.get('ref_no')}` {it.get('fabric_name')} {it.get('color') or ''}：{it.get('reason')}"
+                    )
+            else:
+                lines.append("- **库存/欠料提醒**：暂无异常。")
             sections.append("\n".join(lines))
 
         elif tname == "get_customer_reconciliation":

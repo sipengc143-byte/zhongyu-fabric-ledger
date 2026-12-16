@@ -254,6 +254,12 @@ class TestAccountingAgentPhase1(unittest.TestCase):
         self.assertIn("get_profit_report", called_tools)
         self.assertTrue(all(t["ok"] for t in res["trace"]))
 
+        # Verify alerts summary matches /api/alerts/summary total_count (regression guard)
+        _, api_alerts = self.request_json("/api/alerts/summary", opener=boss)
+        alert_trace = next(t for t in res["trace"] if t["tool_name"] == "get_alerts_summary")
+        self.assertIn(f"共 {api_alerts['total_count']} 项预警", alert_trace["summary"])
+        self.assertIn(f"共 **{api_alerts['total_count']}** 项", res["answer"])
+
         # Verify answer includes real seeded data & ledger DB byte-for-byte unchanged
         self.assertIn("G2606-001", res["answer"])
         after_digest = _snapshot_ledger_db(self.ledger_db)

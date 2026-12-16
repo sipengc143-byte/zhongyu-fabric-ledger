@@ -97,13 +97,13 @@ def _resolve_partner(conn, name: str, partner_type: str = "") -> tuple[str | Non
 
 def _tool_get_alerts_summary(conn, user: dict, args: dict, services: dict):
     data = services["build_alerts_summary"](conn)
-    dye = data.get("dye_lots") or {}
-    rec = data.get("reconciliation") or {}
-    inv = data.get("inventory") or {}
+    dye = data.get("dye_alerts") or {}
+    rec = data.get("reconciliation_alerts") or {}
+    inv = data.get("inventory_alerts") or {}
     summary = (
-        f"共 {data.get('total_alerts', 0)} 项预警（染厂/缸号 {dye.get('count', 0)}、"
-        f"未收应收 ¥{rec.get('total_unpaid_receivable', 0):,.2f}、"
-        f"未付应付 ¥{rec.get('total_unpaid_payable', 0):,.2f}、库存 {inv.get('count', 0)}）"
+        f"共 {data.get('total_count', 0)} 项预警（染厂/缸号 {dye.get('count', 0)}、"
+        f"往来未结 {rec.get('count', 0)} 项[未收 ¥{rec.get('receivable_total', 0):,.2f} / 未付 ¥{rec.get('payable_total', 0):,.2f}]、"
+        f"库存 {inv.get('count', 0)}）"
     )
     return data, summary, {"route": "home", "label": "去首页预警卡片查看"}
 
