@@ -10,11 +10,17 @@ POST {base_url}/chat/completions 接口。本文件直接用 Python 标准库 ur
 3. 「本地体验模式（demo）」：没填 API Key 时也能真实驱动 Agent 主循环调工具查账
 """
 
+import http.client
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
+
+MAX_RETRIES = 2
+RETRY_BASE_DELAY = 1.2
+_RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 
 
 class LLMError(Exception):
@@ -42,79 +48,69 @@ def _parse_tool_args(raw_args) -> dict:
         return {}
 
 
-def call_openai_compatible(config: dict, messages: list[dict], tools: list[dict] | None = None) -> dict:
-    """向任意 OpenAI 兼容接口发起一轮 Chat Completions 请求。"""
-    api_key = (config.get("api_key") or "").strip()
-    provider = (config.get("provider") or "custom").strip().lower()
+def _is_gemini_openai_endpoint(base_url: str) -> bool:
+    return "generativelanguage.googleapis.com" in (base_url or "").lower()
+
+
+def _supports_reasoning_effort(base_url: str, model: str) -> bool:
+    """Gemini 2.5+ / 3+ / 4+ 思考模型在 OpenAI 兼容层支持 reasoning_effort='low'，大幅降低首字延迟。"""
+    if not _is_gemini_openai_endpoint(base_url):
+        return False
+    m = (model or "").lower()
+    if "1.5" in m or "2.0" in m:
+        return False
+    return True
+
+
+def _build_payload(config: dict, messages: list[dict], tools: list[dict] | None, stream: bool = False, include_reasoning_effort: bool = True) -> dict:
     model = (config.get("model") or "").strip()
     base_url = (config.get("base_url") or "").strip()
-
-    if provider != "custom" and not api_key:
-        raise LLMError(
-            f"当前平台（{config.get('provider_label') or provider}）尚未填写 API Key。"
-            "请前往「设置 → 账务助手」填写密钥，或先切换为「本地体验模式」。"
-        )
-    if not model:
-        raise LLMError("尚未指定模型名称（Model），请在「设置 → 账务助手」中填写。")
-
-    url = _build_completions_url(base_url)
     payload = {
         "model": model,
         "messages": messages,
         "temperature": float(config.get("temperature", 0.2)),
     }
+    if stream:
+        payload["stream"] = True
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
+    if include_reasoning_effort and _supports_reasoning_effort(base_url, model):
+        payload["reasoning_effort"] = "low"
+    return payload
 
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-    }
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    timeout = int(config.get("timeout_sec") or 60)
-
+def _parse_http_error(e: urllib.error.HTTPError) -> tuple[int, str]:
+    err_body = ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            data = json.loads(raw)
-    except urllib.error.HTTPError as e:
-        err_body = ""
-        try:
-            err_body = e.read().decode("utf-8", errors="replace")[:400]
-        except Exception:
-            pass
-        finally:
-            e.close()
-        detail = ""
-        try:
-            parsed_err = json.loads(err_body)
+        err_body = e.read().decode("utf-8", errors="replace")[:600]
+    except Exception:
+        pass
+    finally:
+        e.close()
+    detail = ""
+    try:
+        parsed_err = json.loads(err_body)
+        if isinstance(parsed_err, list) and parsed_err and isinstance(parsed_err[0], dict):
+            parsed_err = parsed_err[0]
+        if isinstance(parsed_err, dict):
             detail = (parsed_err.get("error") or {}).get("message") or parsed_err.get("message") or ""
-        except Exception:
-            detail = err_body.strip()
+    except Exception:
+        detail = err_body.strip()
+    return e.code, detail or (e.reason or "")
 
-        if e.code == 401:
-            raise LLMError(f"API Key 无效或已过期（HTTP 401）。{detail}")
-        if e.code in (402, 429):
-            raise LLMError(f"模型账户余额不足或请求过于频繁（HTTP {e.code}）。{detail}")
-        if e.code == 404:
-            raise LLMError(f"接口地址或模型名不存在（HTTP 404），请检查 Base URL 与 Model。{detail}")
-        raise LLMError(f"大模型接口返回异常（HTTP {e.code}）：{detail or e.reason}")
-    except urllib.error.URLError as e:
-        raise LLMError(f"无法连接到大模型接口（{e.reason}），请检查本机网络或接口地址。")
-    except TimeoutError:
-        raise LLMError(f"等待大模型响应超时（超过 {timeout} 秒），请稍后重试。")
-    except Exception as e:
-        raise LLMError(f"解析大模型响应失败：{e}")
 
+def _format_http_error(code: int, detail: str) -> str:
+    if code == 401:
+        return f"API Key 无效或已过期（HTTP 401）。{detail}"
+    if code in (402, 429):
+        return f"模型账户余额不足或触发频率限制（HTTP {code}）。{detail}"
+    if code == 404:
+        return f"接口地址或模型名不存在（HTTP 404），请检查 Base URL 与 Model。{detail}"
+    return f"大模型接口返回异常（HTTP {code}）：{detail}"
+
+
+def _normalize_non_stream_data(data: dict, model: str, provider: str) -> dict:
     choices = data.get("choices") or []
     if not choices:
         raise LLMError("大模型未返回有效内容（choices 为空）。")
@@ -122,7 +118,6 @@ def call_openai_compatible(config: dict, messages: list[dict], tools: list[dict]
     msg = choices[0].get("message") or {}
     content = msg.get("content") or ""
     if isinstance(content, list):
-        # 兼容部分模型以文本块数组形式返回
         content = "".join(
             part.get("text", "") if isinstance(part, dict) else str(part)
             for part in content
@@ -132,14 +127,16 @@ def call_openai_compatible(config: dict, messages: list[dict], tools: list[dict]
     for idx, tc in enumerate(msg.get("tool_calls") or []):
         fn = tc.get("function") or {}
         raw_args = fn.get("arguments") or "{}"
-        tool_calls.append(
-            {
-                "id": tc.get("id") or f"call_{idx + 1}",
-                "name": fn.get("name") or "",
-                "arguments": _parse_tool_args(raw_args),
-                "raw_arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False),
-            }
-        )
+        tc_obj = {
+            "id": tc.get("id") or f"call_{idx + 1}",
+            "name": fn.get("name") or "",
+            "arguments": _parse_tool_args(raw_args),
+            "raw_arguments": raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False),
+        }
+        # 关键兼容：完整保留 Gemini 3/4 思考模型返回的 extra_content (thought_signature)
+        if tc.get("extra_content") is not None:
+            tc_obj["extra_content"] = tc["extra_content"]
+        tool_calls.append(tc_obj)
 
     usage_raw = data.get("usage") or {}
     usage = {
@@ -147,13 +144,277 @@ def call_openai_compatible(config: dict, messages: list[dict], tools: list[dict]
         "completion_tokens": int(usage_raw.get("completion_tokens") or 0),
         "total_tokens": int(usage_raw.get("total_tokens") or 0),
     }
-    return {
+    res = {
         "content": content,
         "tool_calls": tool_calls,
         "usage": usage,
         "model": data.get("model") or model,
         "provider": provider,
     }
+    if msg.get("extra_content") is not None:
+        res["extra_content"] = msg["extra_content"]
+    if msg.get("reasoning_content") is not None:
+        res["reasoning_content"] = msg["reasoning_content"]
+    return res
+
+
+def _validate_remote_config(config: dict) -> tuple[str, str, str, str]:
+    api_key = (config.get("api_key") or "").strip()
+    provider = (config.get("provider") or "custom").strip().lower()
+    model = (config.get("model") or "").strip()
+    base_url = (config.get("base_url") or "").strip()
+
+    if provider != "custom" and not api_key:
+        raise LLMError(
+            f"当前平台（{config.get('provider_label') or provider}）尚未填写 API Key。"
+            "请前往「设置 → 账务助手模型」填写密钥，或先切换为「本地体验模式」。"
+        )
+    if not model:
+        raise LLMError("尚未指定模型名称（Model），请在「设置 → 账务助手模型」中填写。")
+    url = _build_completions_url(base_url)
+    return api_key, provider, model, url
+
+
+def call_openai_compatible(
+    config: dict,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    on_status=None,
+) -> dict:
+    """向任意 OpenAI 兼容接口发起非流式请求（内置 429/5xx/断网自动重试 + Gemini thought_signature 保留）。"""
+    api_key, provider, model, url = _validate_remote_config(config)
+    timeout = int(config.get("timeout_sec") or 60)
+    include_effort = True
+    retries_used = 0
+
+    for attempt in range(MAX_RETRIES + 1):
+        payload = _build_payload(config, messages, tools, stream=False, include_reasoning_effort=include_effort)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw)
+            result = _normalize_non_stream_data(data, model=model, provider=provider)
+            result["retries"] = retries_used
+            return result
+        except urllib.error.HTTPError as e:
+            code, detail = _parse_http_error(e)
+            # 若旧模型不识别 reasoning_effort，立刻去掉该参数重试一次
+            if code == 400 and include_effort and "reasoning_effort" in detail.lower():
+                include_effort = False
+                continue
+            if code in _RETRYABLE_HTTP_CODES and attempt < MAX_RETRIES:
+                retries_used += 1
+                wait_s = round(RETRY_BASE_DELAY * (attempt + 1), 1)
+                if on_status:
+                    on_status(f"模型接口短暂限流/繁忙（HTTP {code}），{wait_s}秒后自动第 {retries_used} 次重试...")
+                time.sleep(wait_s)
+                continue
+            raise LLMError(_format_http_error(code, detail))
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.IncompleteRead, ssl.SSLError) as e:
+            if attempt < MAX_RETRIES:
+                retries_used += 1
+                wait_s = round(RETRY_BASE_DELAY * (attempt + 1), 1)
+                if on_status:
+                    on_status(f"网络连接短暂波动，{wait_s}秒后自动第 {retries_used} 次重试...")
+                time.sleep(wait_s)
+                continue
+            if isinstance(e, TimeoutError):
+                raise LLMError(f"等待大模型响应超时（超过 {timeout} 秒），请稍后重试或切换响应更快的模型。")
+            reason = getattr(e, "reason", str(e))
+            raise LLMError(f"无法连接到大模型接口（{reason}），请检查本机网络/代理或接口地址。")
+        except LLMError:
+            raise
+        except Exception as e:
+            raise LLMError(f"解析大模型响应失败：{e}")
+
+
+def call_openai_compatible_stream(
+    config: dict,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    on_delta=None,
+    on_status=None,
+) -> dict:
+    """
+    向任意 OpenAI 兼容接口发起 SSE 流式请求：
+    - 边生成边通过 on_delta(text) 逐字推送，大幅降低体感延迟；
+    - 增量拼装 tool_calls 并完整保留 Gemini extra_content (thought_signature)；
+    - 遇到 429/5xx/瞬断且尚未输出文字时自动指数退避重试。
+    """
+    api_key, provider, model, url = _validate_remote_config(config)
+    timeout = int(config.get("timeout_sec") or 60)
+    include_effort = True
+    retries_used = 0
+
+    for attempt in range(MAX_RETRIES + 1):
+        payload = _build_payload(config, messages, tools, stream=True, include_reasoning_effort=include_effort)
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        emitted_any_delta = False
+
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+                # 兼容某些代理/接口忽略 stream=true 直接返回整包 JSON
+                if "application/json" in ctype and "text/event-stream" not in ctype:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                    data = json.loads(raw)
+                    result = _normalize_non_stream_data(data, model=model, provider=provider)
+                    if result["content"] and not result["tool_calls"] and on_delta:
+                        on_delta(result["content"])
+                    result["retries"] = retries_used
+                    return result
+
+                content_parts: list[str] = []
+                reasoning_parts: list[str] = []
+                msg_extra_content = None
+                tc_map: dict[int, dict] = {}
+                usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                resp_model = model
+
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        if data_str == "[DONE]":
+                            break
+                        continue
+                    try:
+                        chunk = json.loads(data_str)
+                    except Exception:
+                        continue
+
+                    if chunk.get("model"):
+                        resp_model = chunk["model"]
+                    if isinstance(chunk.get("usage"), dict):
+                        u = chunk["usage"]
+                        usage = {
+                            "prompt_tokens": int(u.get("prompt_tokens") or usage["prompt_tokens"]),
+                            "completion_tokens": int(u.get("completion_tokens") or usage["completion_tokens"]),
+                            "total_tokens": int(u.get("total_tokens") or usage["total_tokens"]),
+                        }
+
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or choices[0].get("message") or {}
+
+                    if delta.get("extra_content") is not None:
+                        msg_extra_content = delta["extra_content"]
+                    if delta.get("reasoning_content"):
+                        reasoning_parts.append(str(delta["reasoning_content"]))
+
+                    # 增量拼接 tool_calls（关键：同步保留每个 tool_call 上的 extra_content / thought_signature）
+                    for pos, tc in enumerate(delta.get("tool_calls") or []):
+                        idx = tc.get("index")
+                        if idx is None:
+                            idx = pos
+                        slot = tc_map.setdefault(
+                            int(idx),
+                            {"id": "", "name": "", "raw_arguments": "", "extra_content": None},
+                        )
+                        if tc.get("id"):
+                            slot["id"] = tc["id"]
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["raw_arguments"] += fn["arguments"]
+                        if tc.get("extra_content") is not None:
+                            slot["extra_content"] = tc["extra_content"]
+
+                    piece = delta.get("content")
+                    if piece:
+                        if isinstance(piece, list):
+                            piece = "".join(
+                                p.get("text", "") if isinstance(p, dict) else str(p) for p in piece
+                            )
+                        piece_str = str(piece)
+                        if piece_str:
+                            content_parts.append(piece_str)
+                            if on_delta and not tc_map:
+                                emitted_any_delta = True
+                                on_delta(piece_str)
+
+                tool_calls = []
+                for idx in sorted(tc_map.keys()):
+                    slot = tc_map[idx]
+                    raw_args = slot["raw_arguments"] or "{}"
+                    tc_obj = {
+                        "id": slot["id"] or f"call_{idx + 1}",
+                        "name": slot["name"],
+                        "arguments": _parse_tool_args(raw_args),
+                        "raw_arguments": raw_args,
+                    }
+                    if slot["extra_content"] is not None:
+                        tc_obj["extra_content"] = slot["extra_content"]
+                    tool_calls.append(tc_obj)
+
+                res = {
+                    "content": "".join(content_parts),
+                    "tool_calls": tool_calls,
+                    "usage": usage,
+                    "model": resp_model,
+                    "provider": provider,
+                    "retries": retries_used,
+                }
+                if msg_extra_content is not None:
+                    res["extra_content"] = msg_extra_content
+                if reasoning_parts:
+                    res["reasoning_content"] = "".join(reasoning_parts)
+                return res
+
+        except urllib.error.HTTPError as e:
+            code, detail = _parse_http_error(e)
+            if code == 400 and include_effort and "reasoning_effort" in detail.lower() and not emitted_any_delta:
+                include_effort = False
+                continue
+            if code in _RETRYABLE_HTTP_CODES and attempt < MAX_RETRIES and not emitted_any_delta:
+                retries_used += 1
+                wait_s = round(RETRY_BASE_DELAY * (attempt + 1), 1)
+                if on_status:
+                    on_status(f"模型接口短暂限流/繁忙（HTTP {code}），{wait_s}秒后自动第 {retries_used} 次重试...")
+                time.sleep(wait_s)
+                continue
+            raise LLMError(_format_http_error(code, detail))
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.IncompleteRead, ssl.SSLError) as e:
+            if attempt < MAX_RETRIES and not emitted_any_delta:
+                retries_used += 1
+                wait_s = round(RETRY_BASE_DELAY * (attempt + 1), 1)
+                if on_status:
+                    on_status(f"网络连接短暂波动，{wait_s}秒后自动第 {retries_used} 次重试...")
+                time.sleep(wait_s)
+                continue
+            if isinstance(e, TimeoutError):
+                raise LLMError(f"等待大模型响应超时（超过 {timeout} 秒），请稍后重试或切换国内高速模型。")
+            reason = getattr(e, "reason", str(e))
+            raise LLMError(f"无法连接到大模型接口（{reason}），请检查本机网络/代理或接口地址。")
+        except LLMError:
+            raise
+        except Exception as e:
+            raise LLMError(f"流式解析大模型响应失败：{e}")
 
 
 def test_llm_connection(config: dict) -> dict:

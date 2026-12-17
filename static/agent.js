@@ -7,6 +7,7 @@
     sessions: [],
     showHistory: false,
     loading: false,
+    liveDraft: null,
     config: null,
     lastUserId: null,
   };
@@ -203,7 +204,7 @@
         <div class="agent-trace-body">
           ${stepsHtml || `<div class="muted">本轮直接回答，未触发数据库查账工具。</div>`}
           <div class="agent-trace-meta">
-            模型：<code>${esc(u.model || "-")}</code> ｜ 推理轮次：${u.steps || 1} 轮
+            模型：<code>${esc(u.model || "-")}</code> ｜ 推理轮次：${u.steps || 1} 轮${u.retries ? ` ｜ 自动重试：${u.retries} 次` : ""}
           </div>
         </div>
       </details>
@@ -281,16 +282,67 @@
       })
       .join("");
 
-    const loadingHtml = agentState.loading
-      ? `
+    let loadingHtml = "";
+    if (agentState.loading && agentState.liveDraft) {
+      const d = agentState.liveDraft;
+      const doneStepsHtml = (d.trace || [])
+        .map(
+          (st, idx) => `
+          <div class="agent-trace-step">
+            <div class="agent-trace-step-top">
+              <span class="agent-trace-idx">第 ${idx + 1} 步</span>
+              <span class="agent-trace-label">${esc(st.tool_label || st.tool_name)}</span>
+              <span class="agent-trace-badge ${st.blocked ? "is-blocked" : st.ok ? "is-ok" : "is-err"}">${st.blocked ? "权限拦截" : st.ok ? "成功" : "异常"}</span>
+              <span class="agent-trace-ms">${st.duration_ms || 0}ms</span>
+            </div>
+            <div class="agent-trace-summary">${esc(st.summary || "")}</div>
+          </div>
+        `
+        )
+        .join("");
+
+      const activeToolHtml = d.activeTool
+        ? `
+          <div class="agent-trace-step is-running">
+            <div class="agent-trace-step-top">
+              <span class="alerts-spinner"></span>
+              <span class="agent-trace-label">正在执行：${esc(d.activeTool.tool_label || d.activeTool.tool_name)}</span>
+            </div>
+          </div>
+        `
+        : "";
+
+      const liveTraceBox =
+        doneStepsHtml || activeToolHtml
+          ? `
+            <div class="agent-trace">
+              <div class="agent-trace-toggle">
+                <span class="agent-trace-dot is-pulsing"></span>
+                <span>实时查账过程（已完成 ${(d.trace || []).length} 步）</span>
+              </div>
+              <div class="agent-trace-body">
+                ${doneStepsHtml}
+                ${activeToolHtml}
+              </div>
+            </div>
+          `
+          : "";
+
+      const liveBody = d.content
+        ? `<div class="agent-bubble-ai agent-streaming-bubble">${renderAgentMarkdown(d.content)}<span class="agent-cursor"></span></div>`
+        : `<div class="agent-thinking-card"><span class="alerts-spinner"></span><span>${esc(d.statusText || "Agent 正在思考并调用账务只读工具...")}</span></div>`;
+
+      loadingHtml = `<div class="agent-msg is-assistant">${liveTraceBox}${liveBody}</div>`;
+    } else if (agentState.loading) {
+      loadingHtml = `
         <div class="agent-msg is-assistant">
           <div class="agent-thinking-card">
             <span class="alerts-spinner"></span>
             <span>Agent 正在思考并调用账务只读工具查数...</span>
           </div>
         </div>
-      `
-      : "";
+      `;
+    }
 
     box.innerHTML = html + loadingHtml;
     box.scrollTop = box.scrollHeight;
@@ -305,13 +357,27 @@
 
     agentState.messages.push({ role: "user", content: text });
     agentState.loading = true;
+    agentState.liveDraft = {
+      statusText: "正在连接大模型并规划查账步骤...",
+      activeTool: null,
+      trace: [],
+      content: "",
+    };
     const sendBtn = document.getElementById("btnAgentSend");
     if (sendBtn) sendBtn.disabled = true;
     renderMessages();
 
+    let receivedDone = false;
+
     try {
-      const res = await api("/api/agent/chat", {
+      const token = localStorage.getItem("zy_token") || "";
+      const headers = { "Content-Type": "application/json", Accept: "text/event-stream" };
+      if (token) headers["X-Session-Token"] = token;
+
+      const res = await fetch("/api/agent/chat/stream", {
         method: "POST",
+        credentials: "same-origin",
+        headers,
         body: JSON.stringify({
           message: text,
           session_id: agentState.sessionId,
@@ -319,23 +385,126 @@
           month: app.month || "",
         }),
       });
-      if (res.session_id) agentState.sessionId = res.session_id;
-      agentState.messages.push({
-        role: "assistant",
-        content: res.answer || res.error || "无返回内容",
-        trace: res.trace || [],
-        usage: res.usage || {},
-      });
+
+      if (res.status === 401) {
+        localStorage.removeItem("zy_token");
+        showLogin();
+        throw new Error("登录已失效，请重新登录");
+      }
+      if (!res.ok) {
+        let errObj = {};
+        try { errObj = await res.json(); } catch (_) {}
+        throw new Error(errObj.error || `请求失败 (${res.status})`);
+      }
+
+      if (!res.body || !res.body.getReader) {
+        // 极旧浏览器兜底退回同步接口
+        const fallback = await api("/api/agent/chat", {
+          method: "POST",
+          body: JSON.stringify({
+            message: text,
+            session_id: agentState.sessionId,
+            year: app.year || "",
+            month: app.month || "",
+          }),
+        });
+        if (fallback.session_id) agentState.sessionId = fallback.session_id;
+        agentState.messages.push({
+          role: "assistant",
+          content: fallback.answer || fallback.error || "无返回内容",
+          trace: fallback.trace || [],
+          usage: fallback.usage || {},
+        });
+        receivedDone = true;
+      } else {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        const handleEvent = (ev) => {
+          if (!ev || typeof ev !== "object") return;
+          if (ev.type === "session" && ev.session_id) {
+            agentState.sessionId = ev.session_id;
+          } else if (ev.type === "status") {
+            agentState.liveDraft.statusText = ev.text || "";
+            renderMessages();
+          } else if (ev.type === "reset_draft") {
+            agentState.liveDraft.content = "";
+            renderMessages();
+          } else if (ev.type === "tool_start") {
+            agentState.liveDraft.activeTool = ev;
+            agentState.liveDraft.statusText = `正在执行：${ev.tool_label || ev.tool_name}...`;
+            renderMessages();
+          } else if (ev.type === "tool_end" && ev.entry) {
+            agentState.liveDraft.activeTool = null;
+            agentState.liveDraft.trace.push(ev.entry);
+            renderMessages();
+          } else if (ev.type === "delta" && ev.text) {
+            agentState.liveDraft.content += ev.text;
+            renderMessages();
+          } else if (ev.type === "done" && ev.result) {
+            receivedDone = true;
+            const r = ev.result;
+            if (r.session_id) agentState.sessionId = r.session_id;
+            agentState.messages.push({
+              role: "assistant",
+              content: r.answer || r.error || "无返回内容",
+              trace: r.trace || [],
+              usage: r.usage || {},
+            });
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split("\n\n");
+          buffer = frames.pop() || "";
+          for (const frame of frames) {
+            for (const line of frame.split("\n")) {
+              const trimmed = line.trim();
+              if (!trimmed.startsWith("data:")) continue;
+              const payloadStr = trimmed.slice(5).trim();
+              if (!payloadStr) continue;
+              try {
+                handleEvent(JSON.parse(payloadStr));
+              } catch (_) {}
+            }
+          }
+        }
+        // 处理尾部残留帧
+        if (buffer.trim()) {
+          for (const line of buffer.split("\n")) {
+            const trimmed = line.trim();
+            if (trimmed.startsWith("data:")) {
+              try {
+                handleEvent(JSON.parse(trimmed.slice(5).trim()));
+              } catch (_) {}
+            }
+          }
+        }
+      }
+
+      if (!receivedDone && agentState.liveDraft) {
+        agentState.messages.push({
+          role: "assistant",
+          content: agentState.liveDraft.content || "⚠️ 连接提前中断，请重试。",
+          trace: agentState.liveDraft.trace || [],
+          usage: {},
+        });
+      }
       await loadSessions();
     } catch (err) {
       agentState.messages.push({
         role: "assistant",
         content: `⚠️ 请求失败：${err.message}`,
-        trace: [],
+        trace: (agentState.liveDraft && agentState.liveDraft.trace) || [],
         usage: {},
       });
     } finally {
       agentState.loading = false;
+      agentState.liveDraft = null;
       if (sendBtn) sendBtn.disabled = false;
       renderMessages();
     }

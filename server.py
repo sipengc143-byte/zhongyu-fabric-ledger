@@ -34,6 +34,7 @@ from agent import (
     init_agent_db,
     list_user_sessions,
     run_agent_chat,
+    run_agent_chat_stream,
     save_agent_config,
     test_llm_connection,
 )
@@ -3242,6 +3243,44 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     ensure_processor_warehouse(conn, r["name"])
                 conn.commit()
                 return self._send_json({"ok": True})
+
+            if path == "/api/agent/chat/stream":
+                msg_text = (body.get("message") or "").strip()
+                if not msg_text:
+                    return self._send_json({"error": "请输入想查询的问题"}, 400)
+                sid = (body.get("session_id") or "").strip()
+                q_year = str(body.get("year") or "").strip()
+                q_month = str(body.get("month") or "").strip()
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-store")
+                self.send_header("Connection", "close")
+                self.send_header("X-Accel-Buffering", "no")
+                self.end_headers()
+
+                ro_conn = get_conn()
+                try:
+                    ro_conn.execute("PRAGMA query_only = ON")
+                    for ev in run_agent_chat_stream(
+                        conn=ro_conn,
+                        user=user,
+                        message=msg_text,
+                        services=_agent_services(),
+                        session_id=sid,
+                        year=q_year,
+                        month=q_month,
+                        llm_caller=AGENT_LLM_CALLER,
+                        enable_stream=True,
+                    ):
+                        chunk = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                finally:
+                    ro_conn.close()
+                return
 
             if path == "/api/agent/chat":
                 msg_text = (body.get("message") or "").strip()

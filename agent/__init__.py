@@ -9,7 +9,7 @@
 4. 权限硬隔离：工具列表与执行层双重校验当前登录用户角色（仓管严禁查利润/提成）。
 """
 
-from agent.loop import run_agent_chat
+from agent.loop import run_agent_chat, run_agent_chat_stream
 from agent.llm import test_llm_connection
 from agent.store import (
     AGENT_DB_PATH,
@@ -33,4 +33,5 @@ __all__ = [
     "delete_user_session",
     "test_llm_connection",
     "run_agent_chat",
+    "run_agent_chat_stream",
 ]

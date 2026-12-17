@@ -12,6 +12,25 @@
 import json
 import time
 
+# 仅前端导航用的字段无需喂给大模型，去掉可省约 30% Token 并加快推理
+_UI_ONLY_KEYS = {"target_route", "target_filter"}
+
+
+def _compact_for_llm(obj):
+    """递归瘦身工具返回结果：移除前端路由冗余字段与空字符串字段，保留全部数字与关键状态。"""
+    if isinstance(obj, list):
+        return [_compact_for_llm(x) for x in obj]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in _UI_ONLY_KEYS:
+                continue
+            if v is None or v == "":
+                continue
+            out[k] = _compact_for_llm(v)
+        return out
+    return obj
+
 
 def _safe_int(v, default: int, lo: int = 1, hi: int = 50) -> int:
     try:
@@ -836,6 +855,7 @@ def execute_tool(
     try:
         data, summary, route_hint = meta["handler"](conn, user, arguments or {}, services)
         ok = True if not isinstance(data, dict) else (data.get("ok", True) is not False)
+        compact_data = _compact_for_llm(data)
         return {
             "ok": ok,
             "blocked": False,
@@ -845,7 +865,7 @@ def execute_tool(
             "duration_ms": int((time.perf_counter() - t0) * 1000),
             "summary": summary,
             "route_hint": route_hint,
-            "payload_json": json.dumps(data, ensure_ascii=False),
+            "payload_json": json.dumps(compact_data, ensure_ascii=False, separators=(",", ":")),
         }
     except PermissionError as e:
         err = {"ok": False, "error": f"权限拦截：{e}"}

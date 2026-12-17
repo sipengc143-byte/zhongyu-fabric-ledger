@@ -429,6 +429,175 @@ class TestAccountingAgentPhase1(unittest.TestCase):
         self.assertEqual(len(brk["trace"]), 1)
         self.assertIn("步数上限", brk["answer"])
 
+    # 5. Real HTTP SSE streaming + Gemini thought_signature preservation + payload slimming + 429/503 retry
+    def test_sse_stream_gemini_thought_signature_and_retry(self):
+        from http.server import BaseHTTPRequestHandler
+        import agent.llm as llm_mod
+
+        boss = self.login("admin")
+        old_delay = llm_mod.RETRY_BASE_DELAY
+        llm_mod.RETRY_BASE_DELAY = 0.01
+
+        state = {
+            "mode": "gemini_sig",
+            "attempt": 0,
+            "seen_thought_sig": None,
+            "seen_tool_payload": None,
+        }
+
+        class MockOpenAIServer(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                state["attempt"] += 1
+
+                if state["mode"] == "retry_test":
+                    if state["attempt"] == 1:
+                        self.send_response(429)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":{"message":"rate limited"}}')
+                        return
+                    if state["attempt"] == 2:
+                        self.send_response(503)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":{"message":"temporary unavailable"}}')
+                        return
+                    # 3rd attempt succeeds with SSE stream
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.end_headers()
+                    for chunk in (
+                        {"choices": [{"delta": {"content": "重试后"}}]},
+                        {"choices": [{"delta": {"content": "恢复正常！"}}], "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}},
+                    ):
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
+                # Mode: gemini_sig (simulates strict Gemini 4 thought_signature check)
+                msgs = body.get("messages") or []
+                tool_msgs = [m for m in msgs if m.get("role") == "tool"]
+                if not tool_msgs:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.end_headers()
+                    chunk = {
+                        "model": "gemini-4-hydrogen",
+                        "choices": [
+                            {
+                                "delta": {
+                                    "role": "assistant",
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "gem_call_1",
+                                            "type": "function",
+                                            "function": {"name": "get_alerts_summary", "arguments": "{}"},
+                                            "extra_content": {"google": {"thought_signature": "SIG_TEST_GEMINI_999"}},
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+
+                # Turn 2: strictly require thought_signature to be echoed back (just like Google API)
+                asst_tc_msgs = [m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")]
+                if not asst_tc_msgs:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"missing assistant tool_calls"}}')
+                    return
+                tc0 = asst_tc_msgs[-1]["tool_calls"][0]
+                sig = ((tc0.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+                state["seen_thought_sig"] = sig
+                state["seen_tool_payload"] = json.loads(tool_msgs[-1]["content"])
+                if sig != "SIG_TEST_GEMINI_999":
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"Function call is missing a thought_signature"}}')
+                    return
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.end_headers()
+                for piece in ("已核对", "经营预警，", "一切正常。"):
+                    c = {"model": "gemini-4-hydrogen", "choices": [{"delta": {"content": piece}}]}
+                    self.wfile.write(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+
+        mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockOpenAIServer)
+        mock_port = mock_srv.server_address[1]
+        mock_t = threading.Thread(target=mock_srv.serve_forever, daemon=True)
+        mock_t.start()
+
+        def call_sse(msg_text: str):
+            req = urllib.request.Request(
+                f"{self.base_url}/api/agent/chat/stream",
+                data=json.dumps({"message": msg_text}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                method="POST",
+            )
+            events = []
+            with boss.open(req, timeout=10) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                for raw in resp:
+                    line = raw.decode("utf-8").strip()
+                    if line.startswith("data:"):
+                        events.append(json.loads(line[5:].strip()))
+            return events
+
+        try:
+            # Point Agent config at our local Mock Gemini server
+            st, _ = self.request_json(
+                "/api/agent/config",
+                method="PUT",
+                body={
+                    "provider": "custom",
+                    "base_url": f"http://127.0.0.1:{mock_port}/v1beta/openai/",
+                    "model": "gemini-4-hydrogen",
+                    "api_key": "test-key",
+                },
+                opener=boss,
+            )
+            self.assertEqual(st, 200)
+
+            # 5a. Thought signature + SSE stream + payload slimming
+            events = call_sse("帮我看下经营预警")
+            ev_types = [e["type"] for e in events]
+            self.assertEqual(state["seen_thought_sig"], "SIG_TEST_GEMINI_999")
+            self.assertIn("tool_start", ev_types)
+            self.assertIn("tool_end", ev_types)
+            self.assertGreaterEqual(ev_types.count("delta"), 3)
+            self.assertEqual(ev_types[-1], "done")
+            done_res = events[-1]["result"]
+            self.assertTrue(done_res["ok"])
+            self.assertEqual(done_res["answer"], "已核对经营预警，一切正常。")
+            # Verify UI-only keys stripped from tool payload sent to LLM
+            self.assertNotIn("target_route", state["seen_tool_payload"].get("dye_alerts", {}))
+
+            # 5b. 429 + 503 automatic retry recovery
+            state["mode"] = "retry_test"
+            state["attempt"] = 0
+            retry_events = call_sse("测试自动重试")
+            retry_done = retry_events[-1]["result"]
+            self.assertTrue(retry_done["ok"])
+            self.assertEqual(retry_done["answer"], "重试后恢复正常！")
+            self.assertEqual(retry_done["usage"]["retries"], 2)
+            self.assertTrue(any(e["type"] == "status" and "自动第 1 次重试" in e.get("text", "") for e in retry_events))
+        finally:
+            llm_mod.RETRY_BASE_DELAY = old_delay
+            mock_srv.shutdown()
+            mock_srv.server_close()
+            mock_t.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
