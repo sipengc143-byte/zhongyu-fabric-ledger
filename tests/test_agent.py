@@ -484,40 +484,62 @@ class TestAccountingAgentPhase1(unittest.TestCase):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                     self.end_headers()
-                    chunk = {
-                        "model": "gemini-4-hydrogen",
-                        "choices": [
-                            {
-                                "delta": {
-                                    "role": "assistant",
-                                    "tool_calls": [
-                                        {
-                                            "index": 0,
-                                            "id": "gem_call_1",
-                                            "type": "function",
-                                            "function": {"name": "get_alerts_summary", "arguments": "{}"},
-                                            "extra_content": {"google": {"thought_signature": "SIG_TEST_GEMINI_999"}},
-                                        }
-                                    ],
+                    # Simulate Gemini parallel tool calls arriving in separate chunks all with index=0 but unique ids
+                    chunks = [
+                        {
+                            "model": "gemini-4-hydrogen",
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "gem_call_1",
+                                                "type": "function",
+                                                "function": {"name": "get_alerts_summary", "arguments": "{}"},
+                                                "extra_content": {"google": {"thought_signature": "SIG_TEST_GEMINI_999"}},
+                                            }
+                                        ],
+                                    }
                                 }
-                            }
-                        ],
-                    }
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+                            ],
+                        },
+                        {
+                            "model": "gemini-4-hydrogen",
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "role": "assistant",
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "gem_call_2",
+                                                "type": "function",
+                                                "function": {"name": "get_customer_reconciliation", "arguments": "{\"only_unpaid\":true}"},
+                                            }
+                                        ],
+                                    }
+                                }
+                            ],
+                        },
+                    ]
+                    for ch in chunks:
+                        self.wfile.write(f"data: {json.dumps(ch, ensure_ascii=False)}\n\n".encode("utf-8"))
                     self.wfile.write(b"data: [DONE]\n\n")
                     return
 
-                # Turn 2: strictly require thought_signature to be echoed back (just like Google API)
+                # Turn 2: strictly require thought_signature AND two separate tool_calls (not concatenated)
                 asst_tc_msgs = [m for m in msgs if m.get("role") == "assistant" and m.get("tool_calls")]
-                if not asst_tc_msgs:
+                if not asst_tc_msgs or len(asst_tc_msgs[-1]["tool_calls"]) != 2:
                     self.send_response(400)
                     self.end_headers()
-                    self.wfile.write(b'{"error":{"message":"missing assistant tool_calls"}}')
+                    self.wfile.write(b'{"error":{"message":"Request contains an invalid argument (merged tool calls)."}}')
                     return
                 tc0 = asst_tc_msgs[-1]["tool_calls"][0]
                 sig = ((tc0.get("extra_content") or {}).get("google") or {}).get("thought_signature")
                 state["seen_thought_sig"] = sig
-                state["seen_tool_payload"] = json.loads(tool_msgs[-1]["content"])
+                state["seen_tool_payload"] = json.loads(tool_msgs[0]["content"])
                 if sig != "SIG_TEST_GEMINI_999":
                     self.send_response(400)
                     self.end_headers()
@@ -580,6 +602,7 @@ class TestAccountingAgentPhase1(unittest.TestCase):
             done_res = events[-1]["result"]
             self.assertTrue(done_res["ok"])
             self.assertEqual(done_res["answer"], "已核对经营预警，一切正常。")
+            self.assertEqual([t["tool_name"] for t in done_res["trace"]], ["get_alerts_summary", "get_customer_reconciliation"])
             # Verify UI-only keys stripped from tool payload sent to LLM
             self.assertNotIn("target_route", state["seen_tool_payload"].get("dye_alerts", {}))
 

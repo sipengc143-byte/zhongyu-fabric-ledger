@@ -286,7 +286,9 @@ def call_openai_compatible_stream(
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 msg_extra_content = None
-                tc_map: dict[int, dict] = {}
+                tc_list: list[dict] = []
+                tc_by_id: dict[str, dict] = {}
+                tc_by_idx: dict[int, dict] = {}
                 usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
                 resp_model = model
 
@@ -326,18 +328,28 @@ def call_openai_compatible_stream(
                     if delta.get("reasoning_content"):
                         reasoning_parts.append(str(delta["reasoning_content"]))
 
-                    # 增量拼接 tool_calls（关键：同步保留每个 tool_call 上的 extra_content / thought_signature）
+                    # 增量拼接 tool_calls：
+                    # 兼容 OpenAI（按 index 分流、后续块无 id）与 Gemini 并行调用（多个工具都可能带 index=0 但各自有新 id）
                     for pos, tc in enumerate(delta.get("tool_calls") or []):
-                        idx = tc.get("index")
-                        if idx is None:
-                            idx = pos
-                        slot = tc_map.setdefault(
-                            int(idx),
-                            {"id": "", "name": "", "raw_arguments": "", "extra_content": None},
-                        )
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
+                        tc_id = (tc.get("id") or "").strip()
+                        raw_idx = tc.get("index")
+                        idx_key = int(raw_idx) if raw_idx is not None else pos
                         fn = tc.get("function") or {}
+
+                        if tc_id:
+                            slot = tc_by_id.get(tc_id)
+                            if slot is None:
+                                slot = {"id": tc_id, "name": "", "raw_arguments": "", "extra_content": None}
+                                tc_list.append(slot)
+                                tc_by_id[tc_id] = slot
+                            tc_by_idx[idx_key] = slot
+                        else:
+                            slot = tc_by_idx.get(idx_key)
+                            if slot is None:
+                                slot = {"id": f"call_{len(tc_list) + 1}", "name": "", "raw_arguments": "", "extra_content": None}
+                                tc_list.append(slot)
+                                tc_by_idx[idx_key] = slot
+
                         if fn.get("name"):
                             slot["name"] += fn["name"]
                         if fn.get("arguments"):
@@ -354,13 +366,12 @@ def call_openai_compatible_stream(
                         piece_str = str(piece)
                         if piece_str:
                             content_parts.append(piece_str)
-                            if on_delta and not tc_map:
+                            if on_delta and not tc_list:
                                 emitted_any_delta = True
                                 on_delta(piece_str)
 
                 tool_calls = []
-                for idx in sorted(tc_map.keys()):
-                    slot = tc_map[idx]
+                for idx, slot in enumerate(tc_list):
                     raw_args = slot["raw_arguments"] or "{}"
                     tc_obj = {
                         "id": slot["id"] or f"call_{idx + 1}",
