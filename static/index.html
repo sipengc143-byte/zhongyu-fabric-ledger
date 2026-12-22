@@ -162,7 +162,7 @@
             <div class="popover-menu hidden" id="topMoreMenu">
               <button class="popover-item" id="btnRefresh">刷新数据</button>
               <button class="popover-item" onclick="closePopovers();window.print()">打印当前页</button>
-              <a class="popover-item" href="/api/backup" onclick="closePopovers()">备份数据库</a>
+              <a class="popover-item" href="/api/backup" data-hide-role="业务员,仓管" onclick="closePopovers()">备份数据库</a>
             </div>
           </div>
           <button class="btn btn-sm btn-navy" id="btnOpenSaleModal" data-hide-role="仓管">＋ 开销售单</button>
@@ -209,6 +209,6 @@
   <datalist id="dlSalespersons"></datalist>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/app.js?v=40"></script>
+  <script src="/app.js?v=42"></script>
 </body>
 </html>

@@ -5,6 +5,10 @@ import json
 import mimetypes
 import os
 import re
+import sqlite3
+import tempfile
+import threading
+import time
 import urllib.parse
 from datetime import datetime
 from http import cookies
@@ -31,6 +35,40 @@ from db import (
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8899"))
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "").strip().lower() in ("1", "true", "yes")
+
+# Thread-safe in-memory login brute-force rate limiter (per IP + username)
+_LOGIN_LOCK = threading.Lock()
+_LOGIN_FAILS = {}
+_LOGIN_MAX_ATTEMPTS = 8
+_LOGIN_WINDOW_SEC = 300
+
+
+def _check_login_rate_limit(key: str) -> int:
+    """Return remaining lock seconds (>0) if locked, else 0."""
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        stamps = [t for t in _LOGIN_FAILS.get(key, []) if now - t < _LOGIN_WINDOW_SEC]
+        if stamps:
+            _LOGIN_FAILS[key] = stamps
+        else:
+            _LOGIN_FAILS.pop(key, None)
+        if len(stamps) >= _LOGIN_MAX_ATTEMPTS:
+            return max(1, int(_LOGIN_WINDOW_SEC - (now - stamps[0])))
+        return 0
+
+
+def _record_login_failure(key: str):
+    now = time.monotonic()
+    with _LOGIN_LOCK:
+        stamps = [t for t in _LOGIN_FAILS.get(key, []) if now - t < _LOGIN_WINDOW_SEC]
+        stamps.append(now)
+        _LOGIN_FAILS[key] = stamps
+
+
+def _clear_login_failures(key: str):
+    with _LOGIN_LOCK:
+        _LOGIN_FAILS.pop(key, None)
 
 
 def gen_split_lot_no(conn, base_lot_no: str) -> str:
@@ -1394,7 +1432,24 @@ class LedgerHandler(SimpleHTTPRequestHandler):
             return {}
         return json.loads(self.rfile.read(length).decode("utf-8"))
 
+    def _client_ip(self) -> str:
+        addr = self.client_address[0] if self.client_address else ""
+        if addr in ("127.0.0.1", "::1"):
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if xff:
+                return xff
+        return addr
+
+    def _is_https(self) -> bool:
+        if COOKIE_SECURE:
+            return True
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+
     def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Referrer-Policy", "same-origin")
         if not self.path.startswith("/api/"):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         super().end_headers()
@@ -1466,6 +1521,9 @@ class LedgerHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+
+        if path == "/api/health":
+            return self._send_json({"ok": True})
 
         conn = get_conn()
         try:
@@ -2104,12 +2162,29 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 return self._send_json({"users": users})
 
             if path == "/api/backup":
-                with open(DB_PATH, "rb") as f:
-                    raw = f.read()
+                if user["role"] != "老板":
+                    return self._send_json({"error": "仅老板账号可下载数据库备份"}, 403)
+                # Use SQLite online backup API so WAL-mode writes are atomically flushed into the snapshot
+                tmp_fd, tmp_path = tempfile.mkstemp(prefix="zy_backup_", suffix=".db")
+                os.close(tmp_fd)
+                try:
+                    dst = sqlite3.connect(tmp_path)
+                    try:
+                        conn.backup(dst)
+                    finally:
+                        dst.close()
+                    with open(tmp_path, "rb") as f:
+                        raw = f.read()
+                finally:
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
                 fname = f"fabric_ledger_backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -2152,13 +2227,21 @@ class LedgerHandler(SimpleHTTPRequestHandler):
             if path == "/api/login":
                 uname = (body.get("username") or "").strip()
                 pwd = body.get("password") or ""
+                rl_key = f"{self._client_ip()}:{uname.lower()}"
+                wait_sec = _check_login_rate_limit(rl_key)
+                if wait_sec > 0:
+                    mins = max(1, (wait_sec + 59) // 60)
+                    return self._send_json({"error": f"登录失败次数过多，请 {mins} 分钟后再试"}, 429)
                 row = conn.execute(
                     "SELECT * FROM users WHERE username = ? AND is_active = 1", (uname,)
                 ).fetchone()
                 if not row or row["password_hash"] != hash_password(pwd):
+                    _record_login_failure(rl_key)
                     return self._send_json({"error": "账号或密码错误"}, 401)
+                _clear_login_failures(rl_key)
                 token = create_session(conn, row["id"])
                 conn.commit()
+                sec_flag = "; Secure" if self._is_https() else ""
                 return self._send_json(
                     {
                         "token": token,
@@ -2170,7 +2253,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         },
                     },
                     extra_headers=[
-                        ("Set-Cookie", f"ledger_session={token}; Path=/; HttpOnly; SameSite=Lax")
+                        ("Set-Cookie", f"ledger_session={token}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax{sec_flag}")
                     ],
                 )
 
@@ -2184,9 +2267,10 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         conn.commit()
                 except Exception:
                     pass
+                sec_flag = "; Secure" if self._is_https() else ""
                 return self._send_json(
                     {"ok": True},
-                    extra_headers=[("Set-Cookie", "ledger_session=; Path=/; Max-Age=0")],
+                    extra_headers=[("Set-Cookie", f"ledger_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{sec_flag}")],
                 )
 
             user = self._require_auth(conn)
@@ -3687,9 +3771,13 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 }
                 if parts[1] in table_map:
                     if parts[1] == "users":
-                        u = conn.execute("SELECT username FROM users WHERE id=?", (row_id,)).fetchone()
-                        if u and u["username"] == "admin":
-                            return self._send_json({"error": "内置老板账号不可删除"}, 400)
+                        u = conn.execute("SELECT id, username, role FROM users WHERE id=?", (row_id,)).fetchone()
+                        if u and u["id"] == user["id"]:
+                            return self._send_json({"error": "不能删除当前正在登录的账号"}, 400)
+                        if u and u["role"] == "老板":
+                            boss_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role='老板' AND is_active=1").fetchone()[0]
+                            if boss_cnt <= 1:
+                                return self._send_json({"error": "系统至少需保留 1 个老板账号"}, 400)
                     conn.execute(f"DELETE FROM {table_map[parts[1]]} WHERE id = ?", (row_id,))
                     conn.commit()
                     return self._send_json({"ok": True})
