@@ -1,0 +1,6 @@
+# 将下方域名替换为你自己的正式域名（例如 erp.zhongyu-fabric.com）
+# Caddy 会自动免费申请并续期 Let's Encrypt HTTPS 证书
+erp.your-domain.com {
+    encode gzip
+    reverse_proxy 127.0.0.1:8899
+}

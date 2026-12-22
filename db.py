@@ -317,21 +317,26 @@ def init_db():
         """
     )
 
-    # Seed default built-in accounts, main warehouse, and payment accounts
+    # Seed default built-in accounts only when users table is empty (never resurrect deleted demo accounts!)
     now = now_str()
-    default_users = [
-        ("admin", "123456", "老板", "老板"),
-        ("sales1", "123456", "小王(业务)", "业务员"),
-        ("warehouse1", "123456", "老李(仓管)", "仓管"),
-    ]
-    for uname, pwd, dname, role in default_users:
-        cur.execute(
-            """
-            INSERT OR IGNORE INTO users (username, password_hash, display_name, role, is_active, created_at)
-            VALUES (?, ?, ?, ?, 1, ?)
-            """,
-            (uname, hash_password(pwd), dname, role, now),
-        )
+    user_count = cur.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    if user_count == 0:
+        if os.environ.get("PROD_INIT") == "1":
+            default_users = [("admin", "123456", "老板", "老板")]
+        else:
+            default_users = [
+                ("admin", "123456", "老板", "老板"),
+                ("sales1", "123456", "小王(业务)", "业务员"),
+                ("warehouse1", "123456", "老李(仓管)", "仓管"),
+            ]
+        for uname, pwd, dname, role in default_users:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO users (username, password_hash, display_name, role, is_active, created_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                """,
+                (uname, hash_password(pwd), dname, role, now),
+            )
 
     cur.execute(
         "INSERT OR IGNORE INTO warehouses (name, type, partner_name, is_active, created_at) VALUES ('主库', '主库', '', 1, ?)",

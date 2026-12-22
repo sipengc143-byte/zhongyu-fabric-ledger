@@ -4946,12 +4946,12 @@ async function renderSettings(el) {
       <form class="inline-form-bar" onsubmit="saveSetting(event,'/api/settings/users')">
         <div class="f-col"><label>登录账号 *</label><input name="username" required /></div>
         <div class="f-col"><label>显示姓名 *</label><input name="display_name" required /></div>
-        <div class="f-col"><label>密码</label><input name="password" value="123456" required /></div>
+        <div class="f-col"><label>密码 *</label><input type="password" name="password" placeholder="至少6位强密码" minlength="6" required /></div>
         <div class="f-col"><label>角色权限</label><select name="role"><option value="业务员">业务员(开单/看客户)</option><option value="仓管">仓管(采购/投坯/库存)</option><option value="老板">老板(全权限)</option></select></div>
         <button class="btn btn-sm btn-navy">＋ 新增账号</button>
       </form>
       <table class="data-table"><thead><tr><th>账号</th><th>姓名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead><tbody>
-        ${users.map((u) => `<tr><td><code>${esc(u.username)}</code></td><td><strong>${esc(u.display_name)}</strong></td><td><span class="tag tag-navy">${esc(u.role)}</span></td><td><span class="tag tag-ok">启用</span></td><td>${u.username === "admin" ? `<span class="muted">内置</span>` : `<button class="btn btn-xs btn-danger" onclick="delSetting('/api/users/${u.id}')">删</button>`}</td></tr>`).join("")}
+        ${users.map((u) => `<tr><td><code>${esc(u.username)}</code></td><td><strong>${esc(u.display_name)}</strong></td><td><span class="tag tag-navy">${esc(u.role)}</span></td><td><span class="tag tag-ok">启用</span></td><td>${u.id === app.user.id ? `<span class="muted">当前账号</span>` : `<button class="btn btn-xs btn-danger" onclick="delSetting('/api/users/${u.id}')">删</button>`}</td></tr>`).join("")}
       </tbody></table>`;
   } else {
     const cat = tab === "partners_supplier" ? "supplier" : tab === "partners_processor" ? "processor" : "customer";
@@ -4985,6 +4985,7 @@ async function renderSettings(el) {
             ...(isBoss ? [["users", "账号与权限"], ["agent_ai", "账务助手模型"]] : []),
           ].map(([k, lbl]) => `<button class="seg-tab ${tab === k ? "active" : ""}" onclick="app.subState.settingsTab='${k}';renderCurrentRoute()">${lbl}</button>`).join("")}
         </div>
+        ${isBoss ? `<a class="btn btn-sm btn-outline" href="/api/backup">下载账本备份 (.db)</a>` : ""}
       </div>
       <div class="table-wrap">${bodyHtml}</div>
     </div>

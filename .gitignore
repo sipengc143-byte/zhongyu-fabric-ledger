@@ -13,3 +13,4 @@ venv/
 # macOS & unrelated assets
 .DS_Store
 miniature_cafe/
+backups/
