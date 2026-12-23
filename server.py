@@ -1881,7 +1881,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         """
                         SELECT gp.*, w.name AS warehouse_name,
                                ROUND(gp.meters - gp.used_meters, 2) AS remaining_meters,
-                               ROUND((gp.meters - gp.used_meters) * gp.unit_price, 2) AS remaining_amount
+                               ROUND((gp.meters - gp.used_meters) * (CASE WHEN gp.meters > 0 THEN gp.amount / gp.meters ELSE gp.unit_price END), 2) AS remaining_amount
                         FROM grey_purchases gp
                         JOIN warehouses w ON w.id = gp.warehouse_id
                         WHERE gp.category = '白坯' AND (gp.meters - gp.used_meters) > 0.01
@@ -1894,14 +1894,34 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 for r in rows:
                     fn = r["fabric_name"]
                     g = by_fabric.setdefault(
-                        fn, {"fabric_name": fn, "batch_count": 0, "remaining_meters": 0.0, "remaining_amount": 0.0}
+                        fn,
+                        {
+                            "fabric_name": fn,
+                            "batch_count": 0,
+                            "remaining_meters": 0.0,
+                            "remaining_amount": 0.0,
+                            "_sup_map": {},
+                        },
                     )
                     g["batch_count"] += 1
                     g["remaining_meters"] = round(g["remaining_meters"] + r["remaining_meters"], 2)
                     g["remaining_amount"] = round(g["remaining_amount"] + r["remaining_amount"], 2)
+                    sn = (r.get("supplier_name") or "未填供应商").strip()
+                    sm = g["_sup_map"].setdefault(
+                        sn, {"supplier_name": sn, "batch_count": 0, "remaining_meters": 0.0, "remaining_amount": 0.0}
+                    )
+                    sm["batch_count"] += 1
+                    sm["remaining_meters"] = round(sm["remaining_meters"] + r["remaining_meters"], 2)
+                    sm["remaining_amount"] = round(sm["remaining_amount"] + r["remaining_amount"], 2)
                 fabric_summary = []
                 for g in by_fabric.values():
                     g["capital_share"] = round(g["remaining_amount"] / total_amt * 100, 1) if total_amt > 0 else 0.0
+                    sups = []
+                    for sm in g.pop("_sup_map").values():
+                        sm["avg_unit_price"] = round(sm["remaining_amount"] / sm["remaining_meters"], 2) if sm["remaining_meters"] > 0 else 0.0
+                        sups.append(sm)
+                    sups.sort(key=lambda x: -x["remaining_meters"])
+                    g["suppliers"] = sups
                     fabric_summary.append(g)
                 fabric_summary.sort(key=lambda x: -x["remaining_amount"])
                 return self._send_json({"items": rows, "by_fabric": fabric_summary})
@@ -2011,8 +2031,42 @@ class LedgerHandler(SimpleHTTPRequestHandler):
 
                 timeline = []
 
-                # 1. Source grey fabric purchase
-                if lot.get("grey_purchase_id"):
+                # 1. Source grey fabric purchases (supports multi-batch / cross-supplier merge throw!)
+                grey_srcs = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT s.*, gp.date AS gp_date, gp.fabric_name AS gp_fabric,
+                               gp.notes AS gp_notes, w.name AS warehouse_name
+                        FROM dye_lot_grey_sources s
+                        LEFT JOIN grey_purchases gp ON gp.id = s.grey_purchase_id
+                        LEFT JOIN warehouses w ON w.id = gp.warehouse_id
+                        WHERE s.dye_lot_id = ?
+                        ORDER BY s.id ASC
+                        """,
+                        (lid,),
+                    ).fetchall()
+                ]
+                if grey_srcs:
+                    multi_lbl = f"（拼缸共{len(grey_srcs)}批）" if len(grey_srcs) > 1 else ""
+                    for idx_s, gs in enumerate(grey_srcs, 1):
+                        timeline.append(
+                            {
+                                "stage": "purchase",
+                                "badge": f"1. 白坯来源{f' #{idx_s}' if len(grey_srcs) > 1 else ''}{multi_lbl}",
+                                "title": f"{gs['supplier_name']} · {gs.get('gp_fabric') or lot['fabric_name']}",
+                                "date": gs.get("gp_date") or lot["throw_date"],
+                                "ref_no": gs.get("bill_no") or "",
+                                "metrics": [
+                                    {"label": "本缸领用", "value": f"{gs['meters']} 米"},
+                                    {"label": "白坯单价", "value": f"¥{float(gs['unit_cost'] or 0):.2f}/米"},
+                                    {"label": "折合成本", "value": f"¥{float(gs['cost_amount'] or 0):.2f}"},
+                                    {"label": "来源仓", "value": gs.get("warehouse_name") or "主库"},
+                                ],
+                                "notes": gs.get("gp_notes") or "",
+                            }
+                        )
+                elif lot.get("grey_purchase_id"):
                     gp = conn.execute(
                         """
                         SELECT gp.*, w.name AS warehouse_name
@@ -2698,38 +2752,151 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 conn.commit()
                 return self._send_json({"id": gp_id, "bill_no": bill_no}, 201)
 
-            # 2. 投坯成一缸（白坯扣减 + 自动转仓到染厂临时库）
+            # 1B. 同品种多供应商批量进白坯（一次录入自动拆成多张独立采购单）
+            if path == "/api/purchases/batch":
+                if user["role"] not in ("老板", "仓管"):
+                    return self._send_json({"error": "仅老板或仓管可操作采购入库"}, 403)
+                date_str = (body.get("date") or today_str()).strip()
+                cat = body.get("category") or "白坯"
+                fabric = (body.get("fabric_name") or "").strip()
+                unit = body.get("unit") or "米"
+                rows_in = body.get("items") or []
+                if not fabric or not rows_in:
+                    return self._send_json({"error": "请填写品名并至少录入一家供应商明细"}, 400)
+                wh_id = int(body.get("warehouse_id") or get_main_warehouse_id(conn))
+                ensure_fabric(conn, fabric, unit)
+
+                created = []
+                for idx_r, it in enumerate(rows_in, 1):
+                    supplier = (it.get("supplier_name") or "").strip()
+                    qty = round(float(it.get("quantity") or 0), 2)
+                    rolls = float(it.get("rolls") or 0)
+                    price = float(it.get("unit_price") or 0)
+                    if not supplier or qty <= 0:
+                        conn.rollback()
+                        return self._send_json({"error": f"第 {idx_r} 行请填写供应商和大于 0 的数量"}, 400)
+                    meters = to_meters(qty, unit)
+                    amount = round(qty * price, 2)
+                    bill_no = gen_bill_no(conn, "grey_purchases", "bill_no", "CG", date_str)
+                    ensure_partner(conn, supplier, "supplier", "色布" if cat == "色布" else "白坯")
+                    cur = conn.execute(
+                        """
+                        INSERT INTO grey_purchases (
+                            bill_no, date, category, supplier_name, fabric_name, rolls,
+                            quantity, unit, meters, used_meters, unit_price, amount,
+                            warehouse_id, notes, created_by, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            bill_no, date_str, cat, supplier, fabric, rolls,
+                            qty, unit, meters, meters if cat == "色布" else 0.0,
+                            price, amount, wh_id, (it.get("notes") or "").strip(),
+                            user["display_name"], now,
+                        ),
+                    )
+                    gp_id = cur.lastrowid
+                    if cat == "色布" and meters > 0:
+                        lot_no = gen_bill_no(conn, "dye_lots", "lot_no", "SB", date_str)
+                        uc = round(amount / meters, 4) if meters > 0 else 0
+                        conn.execute(
+                            """
+                            INSERT INTO dye_lots (
+                                lot_no, fabric_name, color, supplier_name, salesperson_name, throw_date,
+                                grey_purchase_id, grey_meters, grey_rolls, grey_unit_cost, grey_cost,
+                                dye_finish_date, finished_meters, finished_rolls, total_cost, unit_cost,
+                                stock_meters, warehouse_id, status, notes, created_at
+                            ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '在售', ?, ?)
+                            """,
+                            (
+                                lot_no, fabric, (it.get("color") or "现货色").strip(), supplier, date_str,
+                                gp_id, meters, rolls, uc, amount,
+                                date_str, meters, rolls, amount, uc,
+                                meters, wh_id, "色布直采入库", now,
+                            ),
+                        )
+                    created.append({"id": gp_id, "bill_no": bill_no, "supplier_name": supplier, "meters": meters, "amount": amount})
+                conn.commit()
+                return self._send_json({"ok": True, "count": len(created), "created": created}, 201)
+
+            # 2. 投坯成一缸（支持单批投坯 & 跨批次/跨供应商合并拼缸，白坯扣减 + 自动转仓到染厂临时库）
             if path == "/api/dye-lots/throw":
                 if user["role"] not in ("老板", "仓管"):
                     return self._send_json({"error": "仅老板或仓管可操作投坯"}, 403)
-                gp_id = int(body.get("grey_purchase_id"))
-                throw_meters = round(float(body.get("throw_meters") or 0), 2)
-                throw_rolls = float(body.get("throw_rolls") or 0)
                 dye_house = (body.get("dye_house_name") or "").strip()
-                if not dye_house or throw_meters <= 0:
-                    return self._send_json({"error": "请选择染厂并填写大于 0 的投坯米数"}, 400)
+                throw_rolls = float(body.get("throw_rolls") or 0)
+                if not dye_house:
+                    return self._send_json({"error": "请选择染厂"}, 400)
 
-                gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (gp_id,)).fetchone()
-                if not gp:
-                    return self._send_json({"error": "白坯批次不存在"}, 404)
-                rem = round(gp["meters"] - gp["used_meters"], 2)
-                if throw_meters > rem + 0.01:
-                    return self._send_json({"error": f"白坯可用库存不足！当前仅剩 {rem} 米"}, 400)
+                raw_sources = body.get("sources")
+                if raw_sources and isinstance(raw_sources, list):
+                    src_reqs = []
+                    for s in raw_sources:
+                        sid = int(s.get("grey_purchase_id") or 0)
+                        sm = round(float(s.get("meters") or 0), 2)
+                        if sid > 0 and sm > 0:
+                            src_reqs.append({"grey_purchase_id": sid, "meters": sm})
+                else:
+                    gp_id = int(body.get("grey_purchase_id") or 0)
+                    tm = round(float(body.get("throw_meters") or 0), 2)
+                    src_reqs = [{"grey_purchase_id": gp_id, "meters": tm}] if (gp_id > 0 and tm > 0) else []
+
+                if not src_reqs:
+                    return self._send_json({"error": "请选择白坯批次并填写大于 0 的投坯米数"}, 400)
+
+                merged_req = {}
+                for sr in src_reqs:
+                    merged_req[sr["grey_purchase_id"]] = round(merged_req.get(sr["grey_purchase_id"], 0.0) + sr["meters"], 2)
+
+                resolved_sources = []
+                target_fabric = None
+                total_grey_m = 0.0
+                total_grey_cost = 0.0
+                supplier_order = []
+
+                for sid, use_m in merged_req.items():
+                    gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (sid,)).fetchone()
+                    if not gp or gp["category"] != "白坯":
+                        return self._send_json({"error": f"白坯批次 ID {sid} 不存在"}, 404)
+                    if target_fabric is None:
+                        target_fabric = gp["fabric_name"]
+                    elif (gp["fabric_name"] or "").strip().lower() != (target_fabric or "").strip().lower():
+                        return self._send_json({"error": f"合并投坯必须为相同品名（发现「{target_fabric}」与「{gp['fabric_name']}」）"}, 400)
+                    rem = round(float(gp["meters"] or 0) - float(gp["used_meters"] or 0), 2)
+                    if use_m > rem + 0.01:
+                        return self._send_json({"error": f"白坯批次 {gp['bill_no']}（{gp['supplier_name']}）可用库存不足！当前仅剩 {rem} 米，本次需领用 {use_m} 米"}, 400)
+                    uc = round(float(gp["amount"] or 0) / float(gp["meters"] or 1), 4) if float(gp["meters"] or 0) > 0 else float(gp["unit_price"] or 0)
+                    c_amt = round(use_m * uc, 2)
+                    total_grey_m = round(total_grey_m + use_m, 2)
+                    total_grey_cost = round(total_grey_cost + c_amt, 2)
+                    if gp["supplier_name"] and gp["supplier_name"] not in supplier_order:
+                        supplier_order.append(gp["supplier_name"])
+                    resolved_sources.append({
+                        "gp": gp,
+                        "grey_purchase_id": sid,
+                        "supplier_name": gp["supplier_name"],
+                        "bill_no": gp["bill_no"],
+                        "warehouse_id": gp["warehouse_id"],
+                        "meters": use_m,
+                        "unit_cost": uc,
+                        "cost_amount": c_amt,
+                    })
 
                 throw_date = (body.get("throw_date") or today_str()).strip()
                 lot_no = (body.get("lot_no") or "").strip() or gen_bill_no(conn, "dye_lots", "lot_no", "G", throw_date)
                 if conn.execute("SELECT 1 FROM dye_lots WHERE lot_no = ?", (lot_no,)).fetchone():
                     return self._send_json({"error": f"缸号「{lot_no}」已存在，请换一个缸号或留空由系统自动生成"}, 400)
-                grey_uc = round(gp["amount"] / gp["meters"], 4) if gp["meters"] > 0 else gp["unit_price"]
-                grey_cost = round(throw_meters * grey_uc, 2)
+
+                grey_uc = round(total_grey_cost / total_grey_m, 4) if total_grey_m > 0 else 0.0
+                combined_supplier = " + ".join(supplier_order) if supplier_order else ""
 
                 ensure_partner(conn, dye_house, "processor", "染厂")
                 to_wh_id = ensure_processor_warehouse(conn, dye_house, "染厂")
 
-                conn.execute(
-                    "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
-                    (throw_meters, gp_id),
-                )
+                for rs in resolved_sources:
+                    conn.execute(
+                        "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                        (rs["meters"], rs["grey_purchase_id"]),
+                    )
 
                 cur = conn.execute(
                     """
@@ -2741,19 +2908,34 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '在制', ?, ?)
                     """,
                     (
-                        lot_no, gp["fabric_name"], (body.get("color") or "").strip(),
-                        gp["supplier_name"], (body.get("salesperson_name") or "").strip(), throw_date,
-                        gp_id, throw_meters, throw_rolls, grey_uc, grey_cost,
+                        lot_no, target_fabric, (body.get("color") or "").strip(),
+                        combined_supplier, (body.get("salesperson_name") or "").strip(), throw_date,
+                        resolved_sources[0]["grey_purchase_id"], total_grey_m, throw_rolls, grey_uc, total_grey_cost,
                         dye_house, (body.get("dye_process") or "常规染色").strip(),
                         float(body.get("dye_unit_price") or 0), float(body.get("dye_extra_fee") or 0),
-                        grey_cost, grey_uc, throw_meters, to_wh_id,
+                        total_grey_cost, grey_uc, total_grey_m, to_wh_id,
                         (body.get("notes") or "").strip(), now,
                     ),
                 )
                 lot_id = cur.lastrowid
 
+                for rs in resolved_sources:
+                    conn.execute(
+                        """
+                        INSERT INTO dye_lot_grey_sources (
+                            dye_lot_id, grey_purchase_id, supplier_name, bill_no, meters, unit_cost, cost_amount
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (lot_id, rs["grey_purchase_id"], rs["supplier_name"], rs["bill_no"], rs["meters"], rs["unit_cost"], rs["cost_amount"]),
+                    )
+
                 # 自动生成投坯转仓记录
                 tr_no = gen_bill_no(conn, "transfers", "bill_no", "DB", throw_date)
+                src_note = (
+                    "拼缸投坯：" + " + ".join(f"{rs['supplier_name']}({rs['bill_no']}) {rs['meters']}米" for rs in resolved_sources)
+                    if len(resolved_sources) > 1
+                    else f"从 {resolved_sources[0]['bill_no']} 投坯至 {dye_house}"
+                )
                 conn.execute(
                     """
                     INSERT INTO transfers (
@@ -2762,13 +2944,13 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     ) VALUES (?, ?, ?, ?, '白坯', ?, ?, ?, ?, ?, '投坯自动转仓', ?, ?, ?)
                     """,
                     (
-                        tr_no, throw_date, gp["warehouse_id"], to_wh_id,
-                        lot_id, lot_no, gp["fabric_name"], throw_meters, throw_rolls,
-                        user["display_name"], f"从 {gp['bill_no']} 投坯至 {dye_house}", now,
+                        tr_no, throw_date, resolved_sources[0]["warehouse_id"], to_wh_id,
+                        lot_id, lot_no, target_fabric, total_grey_m, throw_rolls,
+                        user["display_name"], src_note, now,
                     ),
                 )
                 conn.commit()
-                return self._send_json({"id": lot_id, "lot_no": lot_no}, 201)
+                return self._send_json({"id": lot_id, "lot_no": lot_no, "source_count": len(resolved_sources)}, 201)
 
             # 3. 染厂出仓完工确认（自动计算损耗率 + 染费 + 可留在染厂仓或转回主库）
             if path.startswith("/api/dye-lots/") and path.endswith("/finish-dye"):
@@ -3737,13 +3919,45 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     (date_str, supplier, fabric, rolls, qty, unit, meters, price, amount, (notes or "").strip(), gp_id),
                 )
 
-                # Sync linked dye lots so downstream cost & names stay accurate
+                # Sync linked dye lots (both multi-source dye_lot_grey_sources and legacy grey_purchase_id)
                 new_uc = round(amount / meters, 4) if meters > 0 else price
+                conn.execute(
+                    "UPDATE dye_lot_grey_sources SET supplier_name = ?, unit_cost = ?, cost_amount = ROUND(meters * ?, 2) WHERE grey_purchase_id = ?",
+                    (supplier, new_uc, new_uc, gp_id),
+                )
+                multi_lot_ids = [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT DISTINCT dye_lot_id FROM dye_lot_grey_sources WHERE grey_purchase_id = ?",
+                        (gp_id,),
+                    ).fetchall()
+                ]
+                handled_lots = set(multi_lot_ids)
+                for mlid in multi_lot_ids:
+                    srcs = conn.execute(
+                        "SELECT supplier_name, meters, cost_amount FROM dye_lot_grey_sources WHERE dye_lot_id = ? ORDER BY id ASC",
+                        (mlid,),
+                    ).fetchall()
+                    tot_m = round(sum(float(x["meters"] or 0) for x in srcs), 2)
+                    tot_c = round(sum(float(x["cost_amount"] or 0) for x in srcs), 2)
+                    w_uc = round(tot_c / tot_m, 4) if tot_m > 0 else new_uc
+                    sup_list = []
+                    for x in srcs:
+                        if x["supplier_name"] and x["supplier_name"] not in sup_list:
+                            sup_list.append(x["supplier_name"])
+                    conn.execute(
+                        "UPDATE dye_lots SET fabric_name = ?, supplier_name = ?, grey_unit_cost = ?, grey_cost = ? WHERE id = ?",
+                        (fabric, " + ".join(sup_list), w_uc, tot_c, mlid),
+                    )
+                    recalc_dye_lot(conn, mlid)
+
                 linked_lots = conn.execute(
                     "SELECT id, grey_meters, sold_meters FROM dye_lots WHERE grey_purchase_id = ?",
                     (gp_id,),
                 ).fetchall()
                 for l in linked_lots:
+                    if l["id"] in handled_lots:
+                        continue
                     if gp["category"] == "色布" and float(l["sold_meters"] or 0) <= 0.01:
                         conn.execute(
                             """
@@ -4171,7 +4385,18 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         return self._send_json({"error": "缸号不存在"}, 404)
                     if float(lot["sold_meters"] or 0) > 0.01:
                         return self._send_json({"error": "该缸号已有销售出库记录，请先删除对应销售单"}, 400)
-                    if lot["grey_purchase_id"]:
+                    src_rows = conn.execute(
+                        "SELECT grey_purchase_id, meters FROM dye_lot_grey_sources WHERE dye_lot_id = ?",
+                        (row_id,),
+                    ).fetchall()
+                    if src_rows:
+                        for sr in src_rows:
+                            if sr["grey_purchase_id"]:
+                                conn.execute(
+                                    "UPDATE grey_purchases SET used_meters = MAX(0, ROUND(used_meters - ?, 2)) WHERE id = ?",
+                                    (sr["meters"], sr["grey_purchase_id"]),
+                                )
+                    elif lot["grey_purchase_id"]:
                         conn.execute(
                             "UPDATE grey_purchases SET used_meters = MAX(0, ROUND(used_meters - ?, 2)) WHERE id = ?",
                             (lot["grey_meters"], lot["grey_purchase_id"]),

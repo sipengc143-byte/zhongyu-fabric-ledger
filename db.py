@@ -213,6 +213,23 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_fs_lot ON finishing_steps(dye_lot_id);
         CREATE INDEX IF NOT EXISTS idx_fs_house ON finishing_steps(finish_house_name);
 
+        -- 缸号多批次/多供应商白坯领用明细（支持尾布扫尾与跨供应商拼缸）
+        CREATE TABLE IF NOT EXISTS dye_lot_grey_sources (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dye_lot_id INTEGER NOT NULL,
+            grey_purchase_id INTEGER NOT NULL,
+            supplier_name TEXT DEFAULT '',
+            bill_no TEXT DEFAULT '',
+            meters REAL NOT NULL DEFAULT 0,
+            unit_cost REAL NOT NULL DEFAULT 0,
+            cost_amount REAL NOT NULL DEFAULT 0,
+            FOREIGN KEY (dye_lot_id) REFERENCES dye_lots(id) ON DELETE CASCADE,
+            FOREIGN KEY (grey_purchase_id) REFERENCES grey_purchases(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_dlgs_lot ON dye_lot_grey_sources(dye_lot_id);
+        CREATE INDEX IF NOT EXISTS idx_dlgs_gp ON dye_lot_grey_sources(grey_purchase_id);
+
         CREATE TABLE IF NOT EXISTS transfers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             bill_no TEXT NOT NULL UNIQUE,

@@ -1413,7 +1413,33 @@ function formatRollChunkLines(nums) {
 }
 
 window.openSalePrintPreview = function (order, paidAmt = 0, unpaidAmt = 0, useOverlay = false) {
-  const items = order.items || [];
+  const rawItems = order.items || [];
+  // Merge grey fabric (白坯) lines with the same fabric_name + unit + unit_price into ONE row regardless of supplier/batch
+  const items = [];
+  const greyMergeMap = new Map();
+  rawItems.forEach((it) => {
+    const isGrey = Boolean(it.grey_purchase_id) || ["白坯", "白胚"].includes(String(it.color || "").trim());
+    if (!isGrey) {
+      items.push(it);
+      return;
+    }
+    const key = `${String(it.fabric_name || "").trim().toLowerCase()}|${it.unit || order.unit || "米"}|${Number(it.unit_price || 0)}`;
+    if (greyMergeMap.has(key)) {
+      const m = greyMergeMap.get(key);
+      m.quantity = Math.round((Number(m.quantity || 0) + Number(it.quantity || 0)) * 100) / 100;
+      m.amount = Math.round((Number(m.amount || 0) + Number(it.amount || 0)) * 100) / 100;
+      m.rolls = Math.round((Number(m.rolls || 0) + Number(it.rolls || 0)) * 100) / 100;
+      const d1 = String(m.roll_details || "").trim();
+      const d2 = String(it.roll_details || "").trim();
+      if (d2) m.roll_details = d1 ? `${d1} ${d2}` : d2;
+      if (!m.process_desc && it.process_desc) m.process_desc = it.process_desc;
+    } else {
+      const clone = { ...it, color: "白坯", _merged_grey: true };
+      greyMergeMap.set(key, clone);
+      items.push(clone);
+    }
+  });
+
   const totalRolls = items.reduce((s, i) => {
     const parsed = parseRollNumbers(i.roll_details);
     return s + (Number(i.rolls || 0) || parsed.length || 0);
@@ -1431,10 +1457,10 @@ window.openSalePrintPreview = function (order, paidAmt = 0, unpaidAmt = 0, useOv
   const rowsHtml = items.map((it, idx) => {
     const nums = parseRollNumbers(it.roll_details);
     const rollCount = Number(it.rolls || 0) || nums.length || (Number(it.quantity || 0) > 0 ? 1 : 0);
-    const isGreyItem = Boolean(it.grey_purchase_id) || ["白坯", "白胚"].includes(String(it.color || "").trim());
+    const isGreyItem = Boolean(it._merged_grey) || Boolean(it.grey_purchase_id) || ["白坯", "白胚"].includes(String(it.color || "").trim());
     const remarkText = (it.process_desc || "").trim()
       || (isGreyItem
-        ? (it.lot_no ? `白坯 ${it.lot_no}` : "白坯")
+        ? "白坯"
         : (it.lot_no ? (String(it.lot_no).startsWith("缸号") ? it.lot_no : `缸号${it.lot_no}`) : ""));
 
     // Split every 10 rolls into continuation sub-rows matching the exact standard slip photo!
@@ -1604,10 +1630,13 @@ async function renderPurchases(el) {
     <div class="card">
       <div class="card-head">
         <h3>＋ 采购入库（白坯进主库 / 色布直采直接可售）</h3>
-        <div class="seg-tabs">
-          ${["", "白坯", "色布", "小样布费"].map((c) => `
-            <button class="seg-tab ${app.subState.purchaseCat === c ? "active" : ""}" onclick="app.subState.purchaseCat='${c}';renderCurrentRoute()">${c || "全部"}</button>
-          `).join("")}
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <div class="seg-tabs">
+            ${["", "白坯", "色布", "小样布费"].map((c) => `
+              <button class="seg-tab ${app.subState.purchaseCat === c ? "active" : ""}" onclick="app.subState.purchaseCat='${c}';renderCurrentRoute()">${c || "全部"}</button>
+            `).join("")}
+          </div>
+          <button class="btn btn-sm btn-navy" onclick="openBatchPurchaseModal()">＋ 多供应商批量进白坯</button>
         </div>
       </div>
       <form class="inline-form-bar" id="purchaseQuickForm" onsubmit="submitPurchase(event)">
@@ -1674,6 +1703,129 @@ window.submitPurchase = async function (e) {
     });
     await loadMeta();
     toast("采购入库成功");
+    renderCurrentRoute();
+  } catch (err) { toast(err.message); }
+};
+
+window.openBatchPurchaseModal = function () {
+  openModal(`
+    <div class="modal-head">
+      <div>
+        <h3>多供应商批量进白坯（同品种一次录入多家织布厂）</h3>
+        <div class="muted" style="font-size:12px;margin-top:2px">保存后自动拆成独立采购单，各自核算应付账款与独立白坯库存批次</div>
+      </div>
+      <button class="link-btn" onclick="closeModal()">✕</button>
+    </div>
+    <form class="modal-body" id="batchPurchaseForm" onsubmit="submitBatchPurchase(event)">
+      <div class="form-grid-4">
+        <div class="form-row"><label>入库日期 *</label><input type="date" name="date" value="${todayStr()}" required /></div>
+        <div class="form-row"><label>类别</label><select name="category"><option value="白坯" selected>白坯(待投坯/直售)</option><option value="色布">色布(直采现货)</option></select></div>
+        <div class="form-row"><label>统一品名 *</label>${renderComboInput({ name: "fabric_name", placeholder: "选择或输入品名", required: true, options: (app.meta.fabrics || []).map((f) => f.name) })}</div>
+        <div class="form-row"><label>计价单位</label><select name="unit" onchange="recalcBatchPurchase()"><option value="米">米</option><option value="码">码</option></select></div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0">
+        <strong style="font-size:13px">各供应商采购明细</strong>
+        <button type="button" class="btn btn-xs btn-outline" onclick="addBatchPurchaseRow()">＋ 加一家供应商</button>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="min-width:170px">供应商 *</th>
+              <th style="width:70px">支数</th>
+              <th style="width:96px">数量 *</th>
+              <th style="width:86px">单价(元) *</th>
+              <th class="num" style="width:96px">金额</th>
+              <th>备注</th>
+              <th style="width:28px"></th>
+            </tr>
+          </thead>
+          <tbody id="batchPurchaseBody"></tbody>
+        </table>
+      </div>
+      <div class="modal-foot" style="margin-top:14px">
+        <div id="batchPurchaseSummary" class="muted" style="font-size:12.5px"></div>
+        <div>
+          <button type="button" class="btn btn-outline" onclick="closeModal()">取消</button>
+          <button type="submit" class="btn btn-navy">全部保存入库</button>
+        </div>
+      </div>
+    </form>
+  `, "wide");
+  addBatchPurchaseRow();
+  addBatchPurchaseRow();
+};
+
+window.addBatchPurchaseRow = function () {
+  const tbody = document.getElementById("batchPurchaseBody");
+  if (!tbody) return;
+  const tr = document.createElement("tr");
+  tr.innerHTML = `
+    <td>${renderComboInput({ className: "bp-sup", placeholder: "选择或输入供应商", required: true, options: getPartnerNames("supplier"), width: "165px", addAction: "openAddPartnerModal('supplier','白坯')", addLabel: "＋ 新增供应商" })}</td>
+    <td><input class="bp-rolls" type="number" step="0.1" value="0" style="width:62px" /></td>
+    <td><input class="bp-qty" type="number" step="0.01" required placeholder="数量" style="width:88px" oninput="recalcBatchPurchase()" /></td>
+    <td><input class="bp-price" type="number" step="0.01" required placeholder="元" style="width:78px" oninput="recalcBatchPurchase()" /></td>
+    <td class="num bp-amt"><strong>0.00</strong></td>
+    <td><input class="bp-notes" placeholder="选填" style="width:100%" /></td>
+    <td><button type="button" class="link-btn" onclick="this.closest('tr').remove();recalcBatchPurchase()">✕</button></td>
+  `;
+  tbody.appendChild(tr);
+  recalcBatchPurchase();
+};
+
+window.recalcBatchPurchase = function () {
+  const f = document.getElementById("batchPurchaseForm");
+  if (!f) return;
+  const unit = f.unit.value || "米";
+  let cnt = 0, totQty = 0, totAmt = 0;
+  f.querySelectorAll("#batchPurchaseBody tr").forEach((tr) => {
+    const q = Number(tr.querySelector(".bp-qty")?.value || 0);
+    const p = Number(tr.querySelector(".bp-price")?.value || 0);
+    const amt = Math.round(q * p * 100) / 100;
+    const amtEl = tr.querySelector(".bp-amt");
+    if (amtEl) amtEl.innerHTML = `<strong>${fmtMoney(amt)}</strong>`;
+    if (q > 0) cnt += 1;
+    totQty += q;
+    totAmt += amt;
+  });
+  const el = document.getElementById("batchPurchaseSummary");
+  if (el) {
+    const totM = unit === "码" ? Math.round(totQty * YARD_TO_METER * 100) / 100 : Math.round(totQty * 100) / 100;
+    el.innerHTML = `共 <strong>${cnt} 家</strong> 供应商 · 合计 <strong>${fmtNum(totQty)} ${esc(unit)}</strong>${unit === "码" ? ` (折合 ${fmtNum(totM)}米)` : ""} · 总金额 <strong class="text-navy">¥${fmtMoney(totAmt)}</strong>`;
+  }
+};
+
+window.submitBatchPurchase = async function (e) {
+  e.preventDefault();
+  const f = e.target;
+  const items = [];
+  f.querySelectorAll("#batchPurchaseBody tr").forEach((tr) => {
+    const supplier_name = (tr.querySelector(".bp-sup")?.value || "").trim();
+    const quantity = Number(tr.querySelector(".bp-qty")?.value || 0);
+    if (!supplier_name && quantity <= 0) return;
+    items.push({
+      supplier_name,
+      rolls: Number(tr.querySelector(".bp-rolls")?.value || 0),
+      quantity,
+      unit_price: Number(tr.querySelector(".bp-price")?.value || 0),
+      notes: (tr.querySelector(".bp-notes")?.value || "").trim(),
+    });
+  });
+  if (!items.length) return toast("请至少填写一家供应商和数量");
+  try {
+    const res = await api("/api/purchases/batch", {
+      method: "POST",
+      body: JSON.stringify({
+        date: f.date.value,
+        category: f.category.value,
+        fabric_name: f.fabric_name.value.trim(),
+        unit: f.unit.value,
+        items,
+      }),
+    });
+    closeModal();
+    await loadMeta();
+    toast(`批量入库成功！已生成 ${res.count} 张独立采购单并更新各自白坯库存与应付`);
     renderCurrentRoute();
   } catch (err) { toast(err.message); }
 };
@@ -1941,7 +2093,17 @@ async function renderProcessOverview(el) {
 // ==================== 4. GREY STOCK & THROW ====================
 async function renderGreyStock(el) {
   const res = await api("/api/grey-inventory");
-  const items = res.items;
+  const allItems = res.items || [];
+  app._greyStockItems = allItems;
+  const fabFilter = app.subState.greyFabricFilter || "";
+  const supFilter = app.subState.greySupplierFilter || "";
+
+  const fabNames = Array.from(new Set(allItems.map((r) => r.fabric_name).filter(Boolean)));
+  const supNames = Array.from(new Set(allItems.map((r) => r.supplier_name).filter(Boolean)));
+  const items = allItems.filter((r) =>
+    (!fabFilter || r.fabric_name === fabFilter) && (!supFilter || r.supplier_name === supFilter)
+  );
+
   const totalM = items.reduce((s, r) => s + r.remaining_meters, 0);
   const totalAmt = items.reduce((s, r) => s + r.remaining_amount, 0);
   const avgPrice = totalM > 0 ? totalAmt / totalM : 0;
@@ -1949,53 +2111,80 @@ async function renderGreyStock(el) {
   el.innerHTML = `
     <div class="kpi-strip cols-4">
       <div class="kpi-cell"><div class="kpi-label">在库白坯批次</div><div class="kpi-val text-navy">${items.length} 批</div></div>
-      <div class="kpi-cell"><div class="kpi-label">可用白坯米数</div><div class="kpi-val text-orange">${fmtNum(totalM)} 米</div><div class="kpi-sub">随时可投坯发往染厂</div></div>
+      <div class="kpi-cell"><div class="kpi-label">可用白坯米数</div><div class="kpi-val text-orange">${fmtNum(totalM)} 米</div><div class="kpi-sub">支持单批投坯或跨批合并拼缸</div></div>
       <div class="kpi-cell"><div class="kpi-label">在库白坯资金</div><div class="kpi-val">${fmtMoney(totalAmt)} 元</div></div>
       <div class="kpi-cell"><div class="kpi-label">平均白坯单价</div><div class="kpi-val">${avgPrice.toFixed(2)} 元/米</div></div>
     </div>
 
     <div class="card">
       <div class="card-head">
-        <h3>白坯库存明细（点击「投坯成一缸」自动扣减白坯并转仓至染厂临时库）</h3>
-        <button class="btn btn-sm btn-outline" onclick="goRoute('purchases')">＋ 去采购入库</button>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <h3>白坯库存明细</h3>
+          <select class="input-xs" onchange="app.subState.greyFabricFilter=this.value;renderCurrentRoute()">
+            <option value="">全部品名 (${fabNames.length})</option>
+            ${fabNames.map((fn) => `<option value="${esc(fn)}" ${fabFilter === fn ? "selected" : ""}>${esc(fn)}</option>`).join("")}
+          </select>
+          <select class="input-xs" onchange="app.subState.greySupplierFilter=this.value;renderCurrentRoute()">
+            <option value="">全部供应商 (${supNames.length})</option>
+            ${supNames.map((sn) => `<option value="${esc(sn)}" ${supFilter === sn ? "selected" : ""}>${esc(sn)}</option>`).join("")}
+          </select>
+          ${fabFilter || supFilter ? `<button class="btn btn-xs btn-outline" onclick="app.subState.greyFabricFilter='';app.subState.greySupplierFilter='';renderCurrentRoute()">清空筛选</button>` : ""}
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-sm btn-navy hidden" id="btnMergeThrow" onclick="openSelectedMergeThrowModal()">合并投坯成一缸</button>
+          <button class="btn btn-sm btn-outline" onclick="openBatchPurchaseModal()">＋ 多供应商批量进白坯</button>
+          <button class="btn btn-sm btn-outline" onclick="goRoute('purchases')">＋ 采购入库</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>入库日期</th><th>单号</th><th>品名</th><th>供应商</th><th>所在仓</th><th class="num">入库米数</th><th class="num">已投领用</th><th class="num">剩余可用(米)</th><th class="num">单价</th><th class="num">在库金额</th><th>操作</th></tr></thead>
+          <thead><tr><th style="width:34px">选</th><th>入库日期</th><th>单号</th><th>品名</th><th>供应商</th><th>所在仓</th><th class="num">入库米数</th><th class="num">已领用/售</th><th class="num">剩余可用(米)</th><th class="num">单价</th><th class="num">在库金额</th><th>操作</th></tr></thead>
           <tbody>
             ${items.length ? items.map((r) => `
               <tr>
+                <td><input type="checkbox" class="gs-chk" value="${r.id}" data-fabric="${esc(r.fabric_name)}" onchange="updateGreyMergeBtn()" /></td>
                 <td>${esc(r.date)}</td>
                 <td><code>${esc(r.bill_no)}</code></td>
                 <td><strong>${esc(r.fabric_name)}</strong></td>
-                <td>${esc(r.supplier_name)}</td>
+                <td><span class="tag tag-navy">${esc(r.supplier_name)}</span></td>
                 <td><span class="tag tag-gray">${esc(r.warehouse_name)}</span></td>
                 <td class="num">${fmtNum(r.meters)}</td>
                 <td class="num muted">${fmtNum(r.used_meters)}</td>
                 <td class="num text-orange"><strong>${fmtNum(r.remaining_meters)}</strong></td>
                 <td class="num">${fmtNum(r.unit_price)}</td>
                 <td class="num"><strong>${fmtMoney(r.remaining_amount)}</strong></td>
-                <td><button class="btn btn-xs btn-navy" onclick='openThrowModal(${JSON.stringify(r)})'>＋ 投坯成一缸</button></td>
-              </tr>`).join("") : `<tr><td colspan="11" class="muted" style="text-align:center;padding:28px">暂无可用白坯库存，请先在「采购」入库白坯</td></tr>`}
+                <td style="white-space:nowrap"><button class="btn btn-xs btn-navy" onclick='openThrowModal(${JSON.stringify(r)})'>＋ 投坯成一缸</button></td>
+              </tr>`).join("") : `<tr><td colspan="12" class="muted" style="text-align:center;padding:28px">暂无符合条件的可用白坯库存</td></tr>`}
           </tbody>
         </table>
       </div>
     </div>
 
     <div class="card">
-      <div class="card-head"><h3>按品名汇总（看哪款白坯压资金最多）</h3></div>
+      <div class="card-head"><h3>按品名汇总 · 各供应商白坯分布（点击供应商标签可快速筛选）</h3></div>
       <div class="table-wrap">
         <table class="data-table">
-          <thead><tr><th>品名</th><th class="num">批次数</th><th class="num">在库米数</th><th class="num">在库金额</th><th class="num">占白坯资金</th></tr></thead>
+          <thead><tr><th>品名</th><th>各供应商分布（余布 / 均价）</th><th class="num">批次数</th><th class="num">总在库米数</th><th class="num">在库金额</th><th class="num">占白坯资金</th></tr></thead>
           <tbody>
-            ${res.by_fabric.map((f) => `
+            ${res.by_fabric.length ? res.by_fabric.map((f) => `
               <tr>
-                <td><strong>${esc(f.fabric_name)}</strong></td>
+                <td><strong style="cursor:pointer;color:var(--navy)" onclick="app.subState.greyFabricFilter='${esc(f.fabric_name)}';app.subState.greySupplierFilter='';renderCurrentRoute()">${esc(f.fabric_name)}</strong></td>
+                <td>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px">
+                    ${(f.suppliers || []).map((s) => `
+                      <button type="button" class="trace-pill" style="padding:3px 9px;font-size:12px" onclick="app.subState.greyFabricFilter='${esc(f.fabric_name)}';app.subState.greySupplierFilter='${esc(s.supplier_name)}';renderCurrentRoute()">
+                        <strong>${esc(s.supplier_name)}</strong>
+                        <span class="text-orange">${fmtNum(s.remaining_meters)}米</span>
+                        <span class="muted">¥${Number(s.avg_unit_price || 0).toFixed(2)}</span>
+                      </button>
+                    `).join("")}
+                  </div>
+                </td>
                 <td class="num">${f.batch_count}</td>
-                <td class="num">${fmtNum(f.remaining_meters)} 米</td>
+                <td class="num"><strong>${fmtNum(f.remaining_meters)} 米</strong></td>
                 <td class="num"><strong>${fmtMoney(f.remaining_amount)}</strong></td>
                 <td class="num"><span class="tag tag-navy">${f.capital_share}%</span></td>
-              </tr>`).join("")}
+              </tr>`).join("") : `<tr><td colspan="6" class="muted" style="text-align:center;padding:20px">暂无在库白坯</td></tr>`}
           </tbody>
         </table>
       </div>
@@ -2003,21 +2192,114 @@ async function renderGreyStock(el) {
   `;
 }
 
-window.openThrowModal = function (gp) {
+window.updateGreyMergeBtn = function () {
+  const chks = Array.from(document.querySelectorAll(".gs-chk:checked"));
+  const btn = document.getElementById("btnMergeThrow");
+  if (!btn) return;
+  if (!chks.length) {
+    btn.classList.add("hidden");
+    return;
+  }
+  const all = app._greyStockItems || [];
+  const picked = chks.map((c) => all.find((x) => String(x.id) === c.value)).filter(Boolean);
+  const sumM = Math.round(picked.reduce((s, x) => s + Number(x.remaining_meters || 0), 0) * 100) / 100;
+  btn.textContent = `合并投坯成一缸（已选 ${picked.length} 批 · ${fmtNum(sumM)}米）`;
+  btn.classList.remove("hidden");
+};
+
+window.openSelectedMergeThrowModal = function () {
+  const chks = Array.from(document.querySelectorAll(".gs-chk:checked"));
+  if (!chks.length) return toast("请先勾选要合并投坯的白坯批次");
+  const all = app._greyStockItems || [];
+  const picked = chks.map((c) => all.find((x) => String(x.id) === c.value)).filter(Boolean);
+  const fabs = new Set(picked.map((x) => (x.fabric_name || "").trim().toLowerCase()));
+  if (fabs.size > 1) {
+    return toast("合并投坯只能勾选「相同品名」的白坯批次，请取消不同品名的勾选");
+  }
+  openThrowModal(picked);
+};
+
+window.openThrowModal = async function (gpOrList) {
+  const preList = Array.isArray(gpOrList) ? gpOrList : [gpOrList];
+  if (!preList.length) return;
+  const primary = preList[0];
+  let allSameFabric = [];
+  try {
+    const invRes = await api("/api/grey-inventory");
+    const fabKey = (primary.fabric_name || "").trim().toLowerCase();
+    allSameFabric = (invRes.items || []).filter((x) => (x.fabric_name || "").trim().toLowerCase() === fabKey);
+  } catch (_) {
+    allSameFabric = [...preList];
+  }
+  const preIds = new Set(preList.map((x) => x.id));
+  // Order: pre-selected first -> same supplier FIFO -> other suppliers FIFO
+  allSameFabric.sort((a, b) => {
+    const pa = preIds.has(a.id) ? 0 : (a.supplier_name === primary.supplier_name ? 1 : 2);
+    const pb = preIds.has(b.id) ? 0 : (b.supplier_name === primary.supplier_name ? 1 : 2);
+    if (pa !== pb) return pa - pb;
+    return (a.date || "").localeCompare(b.date || "") || a.id - b.id;
+  });
+
+  const totalAvailFabricM = Math.round(allSameFabric.reduce((s, x) => s + Number(x.remaining_meters || 0), 0) * 100) / 100;
+  const initTotalM = Math.round(preList.reduce((s, x) => s + Number(x.remaining_meters || 0), 0) * 100) / 100;
+  const initRolls = Math.round(preList.reduce((s, x) => s + Number(x.rolls || 0), 0) * 10) / 10;
+
+  app._throwCandidates = allSameFabric;
+  app._throwAlloc = {};
+  allSameFabric.forEach((x) => {
+    app._throwAlloc[x.id] = preIds.has(x.id) ? Number(x.remaining_meters || 0) : 0;
+  });
+
   openModal(`
-    <div class="modal-head"><h3>投坯成一缸 · 自动转仓至染厂临时库</h3><button class="link-btn" onclick="closeModal()">✕</button></div>
-    <form class="modal-body" onsubmit="submitThrow(event, ${gp.id})">
-      <div style="background:var(--ice);padding:10px 12px;border-radius:6px;margin-bottom:12px;font-size:12.5px">
-        白坯来源：<strong>${esc(gp.fabric_name)}</strong>（${esc(gp.supplier_name)} · ${esc(gp.bill_no)}），当前剩余可用 <strong class="text-orange">${fmtNum(gp.remaining_meters)} 米</strong>（单价 ${gp.unit_price} 元/米）
+    <div class="modal-head">
+      <h3>投坯成一缸 · 支持尾布扫尾与跨批合并拼缸</h3>
+      <button class="link-btn" onclick="closeModal()">✕</button>
+    </div>
+    <form class="modal-body" id="throwLotForm" onsubmit="submitThrow(event)">
+      <div style="background:var(--ice);padding:10px 12px;border-radius:8px;margin-bottom:12px;font-size:12.5px">
+        品名：<strong>${esc(primary.fabric_name)}</strong> · 当前同品名可用白坯共 <strong>${allSameFabric.length} 批</strong>，总计 <strong class="text-orange">${fmtNum(totalAvailFabricM)} 米</strong>
+        ${allSameFabric.length > 1 ? `<span class="muted">（单批不够投时，直接填目标米数并点「一键补足缺口」即可跨批合并成一缸）</span>` : ""}
       </div>
       <div class="form-grid-2">
         <div class="form-row"><label>投坯日期 *</label><input type="date" name="throw_date" value="${todayStr()}" required /></div>
         <div class="form-row"><label>缸号（留空自动生成）</label><input type="text" name="lot_no" placeholder="如 G2608-001" /></div>
       </div>
       <div class="form-grid-2">
-        <div class="form-row"><label>本次投坯米数 *（最多 ${fmtNum(gp.remaining_meters)}）</label><input type="number" step="0.01" name="throw_meters" max="${gp.remaining_meters}" value="${gp.remaining_meters}" required /></div>
-        <div class="form-row"><label>投坯支数</label><input type="number" step="0.1" name="throw_rolls" value="${gp.rolls || 0}" /></div>
+        <div class="form-row">
+          <label>本次投坯目标米数 *（同品名总可用 ${fmtNum(totalAvailFabricM)} 米）</label>
+          <input type="number" step="0.01" name="throw_meters" max="${totalAvailFabricM}" value="${initTotalM}" required oninput="onThrowTargetChange(this.value)" />
+        </div>
+        <div class="form-row"><label>投坯支数</label><input type="number" step="0.1" name="throw_rolls" value="${initRolls}" /></div>
       </div>
+
+      <div style="margin:6px 0 12px;padding:10px 12px;background:#fafafa;border:0.5px solid var(--border);border-radius:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <strong style="font-size:12.5px">白坯来源批次配比（可单批扫尾 + 跨批/跨供应商补足）</strong>
+          <button type="button" class="btn btn-xs btn-navy" id="btnAutoFillThrow" onclick="autoFillThrowShortage()">一键按先进先出配齐</button>
+        </div>
+        <div id="throwSourcesNotice" style="font-size:12px;margin-bottom:6px"></div>
+        <div class="table-wrap" style="background:#fff;border:0.5px solid var(--border);border-radius:8px">
+          <table class="data-table">
+            <thead><tr><th>供应商</th><th>采购单号 / 日期</th><th class="num">剩余可用(米)</th><th class="num">进价</th><th style="width:120px">本缸领用(米)</th></tr></thead>
+            <tbody id="throwSourcesBody">
+              ${allSameFabric.map((x) => {
+                const uc = Number(x.meters || 0) > 0 ? Number(x.amount || 0) / Number(x.meters) : Number(x.unit_price || 0);
+                const val = app._throwAlloc[x.id] || 0;
+                return `
+                  <tr>
+                    <td><strong>${esc(x.supplier_name)}</strong>${x.id === primary.id ? ` <span class="tag tag-navy">当前</span>` : ""}</td>
+                    <td><code>${esc(x.bill_no)}</code> <span class="muted">${esc(x.date)}</span></td>
+                    <td class="num text-orange"><strong>${fmtNum(x.remaining_meters)}</strong></td>
+                    <td class="num muted">¥${uc.toFixed(2)}/米</td>
+                    <td><input type="number" step="0.01" min="0" max="${x.remaining_meters}" class="input-xs ts-use" data-gp-id="${x.id}" value="${val > 0 ? val : ""}" placeholder="0" style="width:105px" oninput="onThrowSourceMetersInput(${x.id}, this.value)" /></td>
+                  </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+        <div id="throwCostPreview" style="margin-top:8px;font-size:12.5px"></div>
+      </div>
+
       <div class="form-grid-2">
         <div class="form-row">
           <label>发往染厂 *（自动转入该染厂临时库）</label>
@@ -2031,24 +2313,133 @@ window.openThrowModal = function (gp) {
         <div class="form-row"><label>负责业务员</label>${renderComboInput({ name: "salesperson_name", placeholder: "选填", options: (app.meta.salespersons || []).map((s) => s.name) })}</div>
       </div>
       <div class="modal-foot">
-        <span class="muted">保存后立即扣减白坯库存，并生成「主库→染厂临时库」调拨单</span>
+        <span class="muted">保存后精准扣减所选每一批白坯库存，加权核算白坯成本并转入染厂仓</span>
         <div><button type="button" class="btn btn-outline" onclick="closeModal()">取消</button> <button type="submit" class="btn btn-navy">确认投坯</button></div>
       </div>
     </form>
-  `);
+  `, "wide");
+  refreshThrowSourcesSummary();
 };
 
-window.submitThrow = async function (e, gpId) {
+window.onThrowTargetChange = function (val) {
+  const target = Math.max(0, Number(val || 0));
+  const cands = app._throwCandidates || [];
+  if (cands.length === 1) {
+    app._throwAlloc[cands[0].id] = Math.min(target, Number(cands[0].remaining_meters || 0));
+    const inp = document.querySelector(`.ts-use[data-gp-id="${cands[0].id}"]`);
+    if (inp) inp.value = app._throwAlloc[cands[0].id] || "";
+  } else if (cands.length > 1) {
+    // If currently only using first batch and user typed a smaller number, shrink first batch cleanly
+    const usedIds = cands.filter((x) => Number(app._throwAlloc[x.id] || 0) > 0);
+    if (usedIds.length <= 1 && cands[0]) {
+      const cap = Number(cands[0].remaining_meters || 0);
+      const take = Math.min(target, cap);
+      app._throwAlloc[cands[0].id] = Math.round(take * 100) / 100;
+      const inp = document.querySelector(`.ts-use[data-gp-id="${cands[0].id}"]`);
+      if (inp) inp.value = app._throwAlloc[cands[0].id] || "";
+    }
+  }
+  refreshThrowSourcesSummary();
+};
+
+window.onThrowSourceMetersInput = function (gpId, val) {
+  app._throwAlloc[gpId] = Math.max(0, Number(val || 0));
+  const f = document.getElementById("throwLotForm");
+  if (f) {
+    const sum = Math.round(Object.values(app._throwAlloc).reduce((s, v) => s + Number(v || 0), 0) * 100) / 100;
+    f.throw_meters.value = sum;
+  }
+  refreshThrowSourcesSummary();
+};
+
+window.autoFillThrowShortage = function () {
+  const f = document.getElementById("throwLotForm");
+  if (!f) return;
+  let rem = Math.max(0, Number(f.throw_meters.value || 0));
+  const cands = app._throwCandidates || [];
+  cands.forEach((x) => {
+    const cap = Number(x.remaining_meters || 0);
+    const take = Math.round(Math.min(rem, cap) * 100) / 100;
+    app._throwAlloc[x.id] = take;
+    rem = Math.round(Math.max(0, rem - take) * 100) / 100;
+    const inp = document.querySelector(`.ts-use[data-gp-id="${x.id}"]`);
+    if (inp) inp.value = take > 0 ? take : "";
+  });
+  refreshThrowSourcesSummary();
+};
+
+window.refreshThrowSourcesSummary = function () {
+  const f = document.getElementById("throwLotForm");
+  if (!f) return;
+  const target = Math.max(0, Number(f.throw_meters.value || 0));
+  const cands = app._throwCandidates || [];
+  let allocM = 0, totalCost = 0, usedCount = 0;
+  const sups = [];
+  let overErr = "";
+  cands.forEach((x) => {
+    const u = Number(app._throwAlloc[x.id] || 0);
+    if (u > 0.001) {
+      usedCount += 1;
+      allocM = Math.round((allocM + u) * 100) / 100;
+      const uc = Number(x.meters || 0) > 0 ? Number(x.amount || 0) / Number(x.meters) : Number(x.unit_price || 0);
+      totalCost = Math.round((totalCost + u * uc) * 100) / 100;
+      if (x.supplier_name && !sups.includes(x.supplier_name)) sups.push(x.supplier_name);
+      if (u > Number(x.remaining_meters || 0) + 0.01) {
+        overErr = `${x.supplier_name}(${x.bill_no}) 领用超库存（最多 ${fmtNum(x.remaining_meters)}米）`;
+      }
+    }
+  });
+  const gap = Math.round((target - allocM) * 100) / 100;
+  const noticeEl = document.getElementById("throwSourcesNotice");
+  const btn = document.getElementById("btnAutoFillThrow");
+  if (btn) {
+    btn.textContent = gap > 0.01 ? `一键补足缺口 ${fmtNum(gap)} 米` : "一键按先进先出配齐";
+  }
+  if (noticeEl) {
+    if (overErr) {
+      noticeEl.innerHTML = `<span class="text-rose"><strong>${esc(overErr)}</strong></span>`;
+    } else if (gap > 0.01) {
+      noticeEl.innerHTML = `<span class="text-orange">当前已配 <strong>${fmtNum(allocM)} 米</strong>，距离目标 ${fmtNum(target)} 米还差 <strong>${fmtNum(gap)} 米</strong> → 点右侧「一键补足缺口」自动从其他批次补齐</span>`;
+    } else if (sups.length > 1) {
+      noticeEl.innerHTML = `<span class="text-orange">提示：本缸合并了多家供应商白坯（<strong>${esc(sups.join(" + "))}</strong>），请确认染厂可同缸染色</span>`;
+    } else {
+      noticeEl.innerHTML = `<span class="muted">已配齐 ${fmtNum(allocM)} 米（共 ${usedCount} 批），保存后将按各批实际米数扣减白坯库存</span>`;
+    }
+  }
+  const costEl = document.getElementById("throwCostPreview");
+  if (costEl) {
+    const wUc = allocM > 0 ? totalCost / allocM : 0;
+    costEl.innerHTML = `本缸领用 <strong>${usedCount} 批</strong> · 合计 <strong class="text-navy">${fmtNum(allocM)} 米</strong> · 加权白坯单价 <strong>¥${wUc.toFixed(2)}/米</strong> · 白坯总成本 <strong>¥${fmtMoney(totalCost)}</strong>`;
+  }
+};
+
+window.submitThrow = async function (e) {
   e.preventDefault();
   const f = e.target;
+  const cands = app._throwCandidates || [];
+  const sources = [];
+  for (const x of cands) {
+    const u = Math.round(Number(app._throwAlloc[x.id] || 0) * 100) / 100;
+    if (u > 0.001) {
+      if (u > Number(x.remaining_meters || 0) + 0.01) {
+        return toast(`${x.supplier_name}(${x.bill_no}) 领用超库存（最多 ${fmtNum(x.remaining_meters)}米）`);
+      }
+      sources.push({ grey_purchase_id: x.id, meters: u });
+    }
+  }
+  if (!sources.length) return toast("请至少分配一批大于 0 的白坯领用米数");
+  const allocM = Math.round(sources.reduce((s, x) => s + x.meters, 0) * 100) / 100;
+  const targetM = Math.round(Number(f.throw_meters.value || 0) * 100) / 100;
+  if (Math.abs(targetM - allocM) > 0.5) {
+    return toast(`白坯来源合计 ${fmtNum(allocM)} 米与目标投坯 ${fmtNum(targetM)} 米不一致，请点「一键补足缺口」配齐后再提交`);
+  }
   try {
     const res = await api("/api/dye-lots/throw", {
       method: "POST",
       body: JSON.stringify({
-        grey_purchase_id: gpId,
+        sources,
         throw_date: f.throw_date.value,
         lot_no: f.lot_no.value.trim(),
-        throw_meters: Number(f.throw_meters.value),
         throw_rolls: Number(f.throw_rolls.value || 0),
         dye_house_name: f.dye_house_name.value.trim(),
         color: f.color.value.trim(),
@@ -2059,7 +2450,9 @@ window.submitThrow = async function (e, gpId) {
     });
     closeModal();
     await loadMeta();
-    toast(`投坯成功！缸号 ${res.lot_no} 已转入染厂临时库`);
+    toast(res.source_count > 1
+      ? `合并投坯成功（共 ${res.source_count} 批白坯）！缸号 ${res.lot_no} 已转入染厂临时库`
+      : `投坯成功！缸号 ${res.lot_no} 已转入染厂临时库`);
     goRoute("dye-lots");
   } catch (err) { toast(err.message); }
 };
@@ -3482,6 +3875,7 @@ function _normalizeGreyStockItem(g) {
     fabric_name: g.fabric_name,
     color: "白坯",
     supplier_name: g.supplier_name || "",
+    in_date: g.date || "",
     warehouse_name: g.warehouse_name || "主库",
     warehouse_type: "白坯仓",
     stock_meters: Math.round(rem * 100) / 100,
@@ -3600,7 +3994,7 @@ window.setSaleKind = function (kind) {
   const t2 = document.getElementById("saleStep2Title");
   if (t2) {
     t2.textContent = kind === "白坯"
-      ? "2. 可调用的白坯库存现货（勾选出库将自动扣减白坯库存）"
+      ? "2. 可调用的白坯库存现货（按入库先后排序，勾选出库自动扣减白坯库存，打印按同品名合并一行）"
       : "2. 可调用的库存现货（按上方品名与色泽自动匹配）";
   }
   f.querySelectorAll("#saleRowsBody tr").forEach((tr) => {
@@ -3900,7 +4294,7 @@ window.recalcSalePreview = function () {
                   <tr>
                     <td><input type="checkbox" ${st.checked ? "checked" : ""} onchange="toggleSaleAllocCheck('${esc(e.key)}', this.checked)" /></td>
                     <td><span class="tag ${l.is_grey ? "tag-warn" : l.warehouse_type === "后整仓" ? "tag-warn" : l.warehouse_type === "染厂仓" ? "tag-navy" : "tag-ok"}">${l.is_grey ? `白坯 · ${esc(l.warehouse_name)}` : esc(l.warehouse_name)}</span></td>
-                    <td><code>${esc(l.lot_no)}</code>${l.is_grey && l.supplier_name ? `<div class="muted" style="font-size:11px">${esc(l.supplier_name)}</div>` : ""}</td>
+                    <td>${l.is_grey ? `<strong>${esc(l.supplier_name || "白坯")}</strong><div class="muted" style="font-size:11px"><code>${esc(l.lot_no)}</code>${l.in_date ? ` · ${esc(l.in_date)}` : ""}</div>` : `<code>${esc(l.lot_no)}</code>`}</td>
                     <td><strong>${esc(l.fabric_name)}</strong> ${l.color ? `<span class="tag ${l.is_grey ? "tag-warn" : "tag-gray"}">${esc(l.color)}</span>` : ""}</td>
                     <td class="num text-navy"><strong>${fmtNum(e.maxInUnit)} ${esc(unit)}</strong>${unit === "码" ? `<div class="muted">${fmtNum(l.stock_meters)}米</div>` : ""}</td>
                     <td class="num muted">¥${Number(l.unit_cost || 0).toFixed(2)}/米</td>
