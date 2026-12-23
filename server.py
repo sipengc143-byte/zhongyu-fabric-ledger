@@ -331,6 +331,299 @@ def enrich_pending_shortage(conn, orders):
         o["grey_avail_m"] = o_grey
 
 
+def build_factory_stock_ledger(
+    conn,
+    kind: str = "dye",
+    factory: str = "",
+    fabric: str = "",
+    only_remaining: bool = False,
+    year: str = "",
+    month: str = "",
+):
+    """Build anti-retention stock reconciliation ledger for dye houses (染厂) or finishing houses (后整厂)."""
+    factory = (factory or "").strip()
+    fabric = (fabric or "").strip()
+
+    def _match_period(date_str: str) -> bool:
+        d = (date_str or "").strip()
+        if year and d[:4] != year:
+            return False
+        if month and d[5:7] != month.zfill(2):
+            return False
+        return True
+
+    if kind == "finish":
+        all_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT fs.*,
+                       dl.lot_no, dl.fabric_name, dl.color, dl.supplier_name, dl.dye_house_name,
+                       dl.stock_meters, dl.status AS lot_status,
+                       w.name AS warehouse_name, w.type AS warehouse_type, w.partner_name AS wh_partner,
+                       (SELECT MAX(step_no) FROM finishing_steps s2 WHERE s2.dye_lot_id = fs.dye_lot_id) AS max_step_no
+                FROM finishing_steps fs
+                JOIN dye_lots dl ON dl.id = fs.dye_lot_id
+                JOIN warehouses w ON w.id = dl.warehouse_id
+                ORDER BY fs.send_date ASC, fs.id ASC
+                """
+            ).fetchall()
+        ]
+        factories = sorted({(r.get("finish_house_name") or "").strip() for r in all_rows if (r.get("finish_house_name") or "").strip()})
+        fabrics = sorted({(r.get("fabric_name") or "").strip() for r in all_rows if (r.get("fabric_name") or "").strip()})
+
+        rows = []
+        for r in all_rows:
+            fname = (r.get("finish_house_name") or "").strip()
+            fab = (r.get("fabric_name") or "").strip()
+            if factory and fname != factory:
+                continue
+            if fabric and fab != fabric:
+                continue
+            if not _match_period(r.get("send_date") or r.get("complete_date") or ""):
+                continue
+
+            is_latest = int(r["step_no"]) == int(r["max_step_no"] or r["step_no"])
+            in_this_wh = (
+                is_latest
+                and r["warehouse_type"] == "后整仓"
+                and ((r.get("wh_partner") or "").strip() == fname or fname in (r.get("warehouse_name") or ""))
+            )
+            rem_m = round(float(r["stock_meters"] or 0), 2) if in_this_wh else 0.0
+            in_m = round(float(r["input_meters"] or 0), 2)
+            out_m = round(float(r["output_meters"] or 0), 2)
+            loss_m = round(float(r["loss_meters"] or 0), 2) if r["status"] == "已完工" else 0.0
+            loss_r = round(float(r["loss_rate"] or 0), 1) if r["status"] == "已完工" else 0.0
+            taken_m = round(max(0.0, out_m - rem_m), 2) if (r["status"] == "已完工" and out_m > 0) else 0.0
+
+            if r["status"] == "后整中":
+                status_label = "后整加工中（未交货）"
+            elif rem_m > 0.01:
+                status_label = "已完工 · 仍留后整仓"
+            elif not is_latest:
+                status_label = "已转下道后整"
+            elif r["lot_status"] == "已清空":
+                status_label = "已售清空"
+            else:
+                status_label = f"已提走（{r['warehouse_name']}）"
+
+            if only_remaining and rem_m <= 0.01:
+                continue
+
+            rows.append(
+                {
+                    "factory_name": fname,
+                    "lot_no": r["lot_no"],
+                    "step_no": r["step_no"],
+                    "fabric_name": fab,
+                    "color": r.get("color") or "",
+                    "process_name": r.get("process_name") or "",
+                    "send_date": r.get("send_date") or "",
+                    "input_meters": in_m,
+                    "complete_date": r.get("complete_date") or "",
+                    "output_qty": round(float(r.get("output_qty") or 0), 2),
+                    "output_unit": r.get("output_unit") or "码",
+                    "output_meters": out_m,
+                    "loss_meters": loss_m,
+                    "loss_rate": loss_r,
+                    "taken_meters": taken_m,
+                    "remaining_meters": rem_m,
+                    "status_label": status_label,
+                    "roll_details": (r.get("roll_details") or "").strip(),
+                    "is_in_progress": r["status"] == "后整中",
+                }
+            )
+
+        tot_in = round(sum(x["input_meters"] for x in rows), 2)
+        tot_out = round(sum(x["output_meters"] for x in rows), 2)
+        tot_loss = round(sum(x["loss_meters"] for x in rows), 2)
+        done_in = round(sum(x["input_meters"] for x in rows if not x["is_in_progress"]), 2)
+        avg_loss_rate = round(tot_loss / done_in * 100, 1) if done_in > 0 else 0.0
+        tot_taken = round(sum(x["taken_meters"] for x in rows), 2)
+        tot_rem = round(sum(x["remaining_meters"] for x in rows), 2)
+        return {
+            "type": "finish",
+            "factory": factory,
+            "fabric": fabric,
+            "only_remaining": only_remaining,
+            "factories": factories,
+            "fabrics": fabrics,
+            "rows": rows,
+            "summary": {
+                "row_count": len(rows),
+                "remaining_count": sum(1 for x in rows if x["remaining_meters"] > 0.01),
+                "in_progress_count": sum(1 for x in rows if x["is_in_progress"]),
+                "total_input_meters": tot_in,
+                "total_output_meters": tot_out,
+                "total_loss_meters": tot_loss,
+                "avg_loss_rate": avg_loss_rate,
+                "total_taken_meters": tot_taken,
+                "total_remaining_meters": tot_rem,
+                "total_remaining_yards": round(tot_rem / YARD_TO_METER, 2),
+            },
+        }
+
+    # Default: kind == "dye" (染厂存布对账明细表 — matches user's Excel template!)
+    dye_lots = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT dl.*, w.name AS warehouse_name, w.type AS warehouse_type, w.partner_name AS wh_partner,
+                   gp.date AS gp_date, gp.bill_no AS gp_bill_no
+            FROM dye_lots dl
+            JOIN warehouses w ON w.id = dl.warehouse_id
+            LEFT JOIN grey_purchases gp ON gp.id = dl.grey_purchase_id
+            WHERE dl.dye_house_name != ''
+            ORDER BY dl.throw_date ASC, dl.id ASC
+            """
+        ).fetchall()
+    ]
+    # Also include any un-thrown grey purchases physically placed in a dye-house warehouse
+    dye_wh_greys = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT gp.*, w.name AS warehouse_name, w.partner_name AS wh_partner
+            FROM grey_purchases gp
+            JOIN warehouses w ON w.id = gp.warehouse_id
+            WHERE gp.category = '白坯' AND w.type = '染厂仓' AND (gp.meters - gp.used_meters) > 0.01
+            ORDER BY gp.date ASC, gp.id ASC
+            """
+        ).fetchall()
+    ]
+
+    all_factories = sorted(
+        {
+            (r.get("dye_house_name") or "").strip()
+            for r in dye_lots
+            if (r.get("dye_house_name") or "").strip()
+        }
+        | {
+            (r.get("wh_partner") or r.get("warehouse_name") or "").strip()
+            for r in dye_wh_greys
+            if (r.get("wh_partner") or r.get("warehouse_name") or "").strip()
+        }
+    )
+    all_fabrics = sorted(
+        {(r.get("fabric_name") or "").strip() for r in dye_lots if (r.get("fabric_name") or "").strip()}
+        | {(r.get("fabric_name") or "").strip() for r in dye_wh_greys if (r.get("fabric_name") or "").strip()}
+    )
+
+    rows = []
+    for g in dye_wh_greys:
+        fname = (g.get("wh_partner") or g.get("warehouse_name") or "").strip()
+        fab = (g.get("fabric_name") or "").strip()
+        if factory and fname != factory:
+            continue
+        if fabric and fab != fabric:
+            continue
+        if not _match_period(g.get("date") or ""):
+            continue
+        rem_m = round(float(g["meters"] or 0) - float(g["used_meters"] or 0), 2)
+        if only_remaining and rem_m <= 0.01:
+            continue
+        rows.append(
+            {
+                "factory_name": fname,
+                "lot_no": g["bill_no"],
+                "fabric_name": fab,
+                "color": "白坯",
+                "supplier_name": g.get("supplier_name") or "",
+                "in_date": g.get("date") or "",
+                "in_meters": round(float(g["meters"] or 0), 2),
+                "throw_date": "",
+                "throw_meters": round(float(g["used_meters"] or 0), 2),
+                "output_meters": 0.0,
+                "loss_meters": 0.0,
+                "loss_rate": 0.0,
+                "out_meters": 0.0,
+                "remaining_meters": rem_m,
+                "status_label": "白坯留染厂仓（未投坯）",
+                "is_unthrown_grey": True,
+            }
+        )
+
+    for dl in dye_lots:
+        fname = (dl.get("dye_house_name") or "").strip()
+        fab = (dl.get("fabric_name") or "").strip()
+        if factory and fname != factory:
+            continue
+        if fabric and fab != fabric:
+            continue
+        if not _match_period(dl.get("throw_date") or dl.get("gp_date") or ""):
+            continue
+
+        in_this_wh = dl["warehouse_type"] == "染厂仓" and (
+            (dl.get("wh_partner") or "").strip() == fname or fname in (dl.get("warehouse_name") or "")
+        )
+        rem_m = round(float(dl["stock_meters"] or 0), 2) if in_this_wh else 0.0
+        grey_m = round(float(dl["grey_meters"] or 0), 2)
+        fin_m = round(float(dl["finished_meters"] or 0), 2)
+        loss_m = round(float(dl["loss_meters"] or 0), 2) if fin_m > 0 else 0.0
+        loss_r = round(float(dl["loss_rate"] or 0), 1) if fin_m > 0 else 0.0
+        out_m = round(max(0.0, fin_m - rem_m), 2) if fin_m > 0 else 0.0
+
+        if rem_m > 0.01 and dl["status"] == "在制":
+            status_label = "染色中（未出仓）"
+        elif rem_m > 0.01:
+            status_label = "已完工 · 仍留染厂仓"
+        elif dl["warehouse_type"] == "后整仓":
+            status_label = f"已转后整（{dl['warehouse_name']}）"
+        elif dl["status"] == "已清空":
+            status_label = "已售清空"
+        else:
+            status_label = f"已出仓（{dl['warehouse_name']}）"
+
+        if only_remaining and rem_m <= 0.01:
+            continue
+
+        rows.append(
+            {
+                "factory_name": fname,
+                "lot_no": dl["lot_no"],
+                "fabric_name": fab,
+                "color": dl.get("color") or "",
+                "supplier_name": dl.get("supplier_name") or "",
+                "in_date": dl.get("gp_date") or dl.get("throw_date") or "",
+                "in_meters": grey_m,
+                "throw_date": dl.get("throw_date") or "",
+                "throw_meters": grey_m,
+                "output_meters": fin_m,
+                "loss_meters": loss_m,
+                "loss_rate": loss_r,
+                "out_meters": out_m,
+                "remaining_meters": rem_m,
+                "status_label": status_label,
+                "is_unthrown_grey": False,
+            }
+        )
+
+    tot_in = round(sum(x["in_meters"] for x in rows), 2)
+    tot_throw = round(sum(x["throw_meters"] for x in rows), 2)
+    tot_fin = round(sum(x["output_meters"] for x in rows), 2)
+    tot_out = round(sum(x["out_meters"] for x in rows), 2)
+    tot_rem = round(sum(x["remaining_meters"] for x in rows), 2)
+    return {
+        "type": "dye",
+        "factory": factory,
+        "fabric": fabric,
+        "only_remaining": only_remaining,
+        "factories": all_factories,
+        "fabrics": all_fabrics,
+        "rows": rows,
+        "summary": {
+            "row_count": len(rows),
+            "remaining_count": sum(1 for x in rows if x["remaining_meters"] > 0.01),
+            "total_in_meters": tot_in,
+            "total_throw_meters": tot_throw,
+            "total_output_meters": tot_fin,
+            "total_out_meters": tot_out,
+            "total_remaining_meters": tot_rem,
+            "total_remaining_yards": round(tot_rem / YARD_TO_METER, 2),
+        },
+    }
+
+
 def period_filter(date_col: str, year: str, month: str):
     clauses = []
     params = []
@@ -2599,6 +2892,88 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 w.writerow(["合计", "", "", "", "", "", "", "", "", st["total_debit"], st["total_credit"], st["ending_balance"], ""])
                 raw = ("\ufeff" + buf.getvalue()).encode("utf-8")
                 fn = urllib.parse.quote(f"对账单_{st['partner_name']}_{year or '全部'}{month}.csv")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{fn}")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/reports/factory-ledger":
+                kind = q("type", "dye")
+                data = build_factory_stock_ledger(
+                    conn,
+                    kind=kind,
+                    factory=q("factory"),
+                    fabric=q("fabric"),
+                    only_remaining=q("only_remaining") == "1",
+                    year=year,
+                    month=month,
+                )
+                return self._send_json(data)
+
+            if path == "/api/export/factory-ledger-csv":
+                kind = q("type", "dye")
+                data = build_factory_stock_ledger(
+                    conn,
+                    kind=kind,
+                    factory=q("factory"),
+                    fabric=q("fabric"),
+                    only_remaining=q("only_remaining") == "1",
+                    year=year,
+                    month=month,
+                )
+                buf = io.StringIO()
+                w = csv.writer(buf)
+                s = data["summary"]
+                if kind == "finish":
+                    w.writerow([
+                        "序号", "后整厂", "缸号", "道次", "品名", "色泽", "工艺",
+                        "发料入后整日期", "发料投入数量(米)", "完工日期",
+                        "实际产出数量(米)", "本道损耗(米)", "损耗率(%)",
+                        "已提走/转走(米)", "余后整厂库存数量(米)", "当前状态", "细码明细",
+                    ])
+                    for idx_r, r in enumerate(data["rows"], 1):
+                        w.writerow([
+                            idx_r, r["factory_name"], r["lot_no"], f"第{r['step_no']}道",
+                            r["fabric_name"], r["color"], r["process_name"],
+                            r["send_date"], r["input_meters"], r["complete_date"] or "加工中",
+                            r["output_meters"], r["loss_meters"], r["loss_rate"],
+                            r["taken_meters"], r["remaining_meters"], r["status_label"], r["roll_details"],
+                        ])
+                    w.writerow([
+                        "合计", "", "", "", "", "", "", "",
+                        s["total_input_meters"], "", s["total_output_meters"],
+                        s["total_loss_meters"], s["avg_loss_rate"],
+                        s["total_taken_meters"], s["total_remaining_meters"], "", "",
+                    ])
+                    title_prefix = "后整厂存布明细表"
+                else:
+                    w.writerow([
+                        "序号", "染厂", "缸号/批次", "品名", "色泽", "白坯供应商",
+                        "白坯入染厂库日期", "白坯入染厂库数量(米)", "白坯投坯日期", "投坯数量(米)",
+                        "染厂产出(米)", "染色损耗(%)", "已出仓/转走(米)", "余染厂库存的白坯/布数量(米)", "当前状态",
+                    ])
+                    for idx_r, r in enumerate(data["rows"], 1):
+                        w.writerow([
+                            idx_r, r["factory_name"], r["lot_no"], r["fabric_name"],
+                            r["color"], r["supplier_name"],
+                            r["in_date"], r["in_meters"], r["throw_date"], r["throw_meters"],
+                            r["output_meters"], r["loss_rate"], r["out_meters"],
+                            r["remaining_meters"], r["status_label"],
+                        ])
+                    w.writerow([
+                        "合计", "", "", "", "", "", "",
+                        s["total_in_meters"], "", s["total_throw_meters"],
+                        s["total_output_meters"], "", s["total_out_meters"],
+                        s["total_remaining_meters"], "",
+                    ])
+                    title_prefix = "染厂存布明细表"
+
+                raw = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                tag = data["factory"] or "全部厂家"
+                fn = urllib.parse.quote(f"{title_prefix}_{tag}_{today_str()}.csv")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/csv; charset=utf-8")
                 self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{fn}")

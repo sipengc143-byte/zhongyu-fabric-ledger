@@ -2549,7 +2549,10 @@ async function renderDyeLots(el) {
           <button class="seg-tab ${app.subState.lotStatus === st ? "active" : ""}" onclick="app.subState.lotStatus='${st}';renderCurrentRoute()">${lbl}</button>
         `).join("")}
       </div>
-      <button class="btn btn-sm btn-navy" onclick="goRoute('grey-stock')">＋ 去白坯库投坯</button>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <button class="btn btn-sm btn-outline" onclick="openFactoryLedgerPrintModal('dye')">打印染厂存布明细表</button>
+        <button class="btn btn-sm btn-navy" onclick="goRoute('grey-stock')">＋ 去白坯库投坯</button>
+      </div>
     </div>
 
     <div class="dye-card-list">
@@ -3119,7 +3122,10 @@ async function renderFinishLots(el) {
           <h3>多道后整工序明细</h3>
           <div class="muted" style="font-size:12px;margin-top:2px">支持印花 → 贴膜 → 水洗等多道串联，各厂独立核算应付</div>
         </div>
-        <button class="btn btn-sm btn-outline" onclick="goRoute('dye-lots')">← 去染厂工序发第1道</button>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-sm btn-navy" onclick="openFactoryLedgerPrintModal('finish')">打印后整存布明细表</button>
+          <button class="btn btn-sm btn-outline" onclick="goRoute('dye-lots')">← 去染厂工序发第1道</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table class="data-table">
@@ -5833,6 +5839,218 @@ window.openLotTraceModal = async function (queryOrId = "", isLotId = false) {
     }
   });
 })();
+
+// ==================== FACTORY STOCK AUDIT LEDGER PRINT MODAL (染厂 / 后整防留布对账打印表) ====================
+window.openFactoryLedgerPrintModal = async function (kind = "dye", factory = "", fabric = "", onlyRemaining = false) {
+  try {
+    const params = new URLSearchParams();
+    params.set("type", kind);
+    if (factory) params.set("factory", factory);
+    if (fabric) params.set("fabric", fabric);
+    if (onlyRemaining) params.set("only_remaining", "1");
+    if (app.year) params.set("year", app.year);
+    if (app.month) params.set("month", app.month);
+
+    const data = await api("/api/reports/factory-ledger?" + params.toString());
+    const rows = data.rows || [];
+    const s = data.summary || {};
+    const isFinish = data.type === "finish";
+    const csvUrl = "/api/export/factory-ledger-csv?" + params.toString();
+    const factoryLabel = isFinish ? "后整厂" : "染厂";
+    const docTitle = isFinish ? "后整厂存布对账明细表" : "染厂存布对账明细表";
+    const periodLabel = app.year ? `${app.year}年${app.month ? app.month + "月" : "全年"}` : "全部账期";
+
+    const kpiHtml = isFinish
+      ? `
+        <div class="ledger-kpi-row">
+          <div class="ledger-kpi-box"><div class="lk-lbl">累计发料投入</div><div class="lk-val">${fmtNum(s.total_input_meters)} 米</div></div>
+          <div class="ledger-kpi-box"><div class="lk-lbl">累计完工产出 / 均耗</div><div class="lk-val">${fmtNum(s.total_output_meters)} 米 <span class="lk-sub">(${s.avg_loss_rate || 0}%)</span></div></div>
+          <div class="ledger-kpi-box"><div class="lk-lbl">已提走 / 转下道</div><div class="lk-val">${fmtNum(s.total_taken_meters)} 米</div></div>
+          <div class="ledger-kpi-box highlight"><div class="lk-lbl">当前余后整厂库存</div><div class="lk-val">${fmtNum(s.total_remaining_meters)} 米 <span class="lk-sub">(≈${fmtNum(s.total_remaining_yards)}码)</span></div></div>
+        </div>
+      `
+      : `
+        <div class="ledger-kpi-row">
+          <div class="ledger-kpi-box"><div class="lk-lbl">白坯入染厂库合计</div><div class="lk-val">${fmtNum(s.total_in_meters)} 米</div></div>
+          <div class="ledger-kpi-box"><div class="lk-lbl">累计投坯数量</div><div class="lk-val">${fmtNum(s.total_throw_meters)} 米</div></div>
+          <div class="ledger-kpi-box"><div class="lk-lbl">染厂产出 / 已出仓</div><div class="lk-val">${fmtNum(s.total_output_meters)} / ${fmtNum(s.total_out_meters)} 米</div></div>
+          <div class="ledger-kpi-box highlight"><div class="lk-lbl">余染厂库存数量</div><div class="lk-val">${fmtNum(s.total_remaining_meters)} 米 <span class="lk-sub">(≈${fmtNum(s.total_remaining_yards)}码)</span></div></div>
+        </div>
+      `;
+
+    const tableHtml = isFinish
+      ? `
+        <table class="slip-table ledger-print-table">
+          <thead>
+            <tr>
+              <th style="width:34px">序号</th>
+              <th style="width:82px">后整厂</th>
+              <th style="width:84px">缸号 / 道次</th>
+              <th style="width:108px">品名 / 色泽 / 工艺</th>
+              <th style="width:76px">发料入后整日期</th>
+              <th style="width:68px">发料投入(米)</th>
+              <th style="width:74px">完工日期</th>
+              <th style="width:76px">实际产出</th>
+              <th style="width:68px">本道损耗</th>
+              <th style="width:68px">已提走/转走(米)</th>
+              <th style="width:78px">余后整厂库存(米)</th>
+              <th>当前状态 / 细码</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.length ? rows.map((r, idx) => {
+              const rdPrev = formatRollDetailsPreview(r.roll_details, 4);
+              return `
+                <tr>
+                  <td class="c">${idx + 1}</td>
+                  <td class="c"><strong>${esc(r.factory_name)}</strong></td>
+                  <td class="c">${esc(r.lot_no)}<br><span style="font-size:11px">第${r.step_no}道</span></td>
+                  <td class="c">${esc(r.fabric_name)}${r.color ? ` / ${esc(r.color)}` : ""}${r.process_name ? `<br><span style="font-size:11px">${esc(r.process_name)}</span>` : ""}</td>
+                  <td class="c">${esc(r.send_date)}</td>
+                  <td class="r">${fmtNum(r.input_meters)}</td>
+                  <td class="c">${esc(r.complete_date || "加工中")}</td>
+                  <td class="r">${r.output_meters > 0 ? `${fmtNum(r.output_meters)}米<br><span style="font-size:10.5px">(${fmtNum(r.output_qty)}${esc(r.output_unit)})</span>` : "-"}</td>
+                  <td class="r">${r.output_meters > 0 ? `<span style="${r.loss_rate >= 5 ? "font-weight:700;text-decoration:underline" : ""}">${r.loss_rate}%</span><br><span style="font-size:10.5px">${r.loss_meters >= 0 ? "-" : "+"}${fmtNum(Math.abs(r.loss_meters))}米</span>` : "-"}</td>
+                  <td class="r">${fmtNum(r.taken_meters)}</td>
+                  <td class="r" style="${r.remaining_meters > 0.01 ? "font-weight:700;background:#fff8e6" : ""}">${fmtNum(r.remaining_meters)}</td>
+                  <td class="c" style="font-size:11px">${esc(r.status_label)}${rdPrev ? `<br>${esc(rdPrev)}` : ""}</td>
+                </tr>`;
+            }).join("") : `<tr><td colspan="12" class="c" style="padding:24px">当前筛选条件下暂无后整存布记录</td></tr>`}
+            <tr style="font-weight:700;background:#f7f7f7">
+              <td class="c" colspan="5">合 计（共 ${rows.length} 条 · 其中 ${s.remaining_count || 0} 条仍有留存）</td>
+              <td class="r">${fmtNum(s.total_input_meters)}</td>
+              <td class="c">-</td>
+              <td class="r">${fmtNum(s.total_output_meters)}米</td>
+              <td class="r">${s.avg_loss_rate || 0}%</td>
+              <td class="r">${fmtNum(s.total_taken_meters)}</td>
+              <td class="r" style="background:#fff3cd">${fmtNum(s.total_remaining_meters)}</td>
+              <td class="c">余 ≈${fmtNum(s.total_remaining_yards)}码</td>
+            </tr>
+          </tbody>
+        </table>
+      `
+      : `
+        <table class="slip-table ledger-print-table">
+          <thead>
+            <tr>
+              <th style="width:34px">序号</th>
+              <th style="width:82px">染厂</th>
+              <th style="width:128px">品名 / 缸号 / 色泽</th>
+              <th style="width:82px">白坯入染厂库日期</th>
+              <th style="width:82px">白坯入染厂库数量(米)</th>
+              <th style="width:80px">白坯投坯日期</th>
+              <th style="width:74px">投坯数量(米)</th>
+              <th style="width:82px">染厂产出 / 损耗</th>
+              <th style="width:76px">已出仓/转走(米)</th>
+              <th style="width:92px">余染厂库存的白坯/布数量(米)</th>
+              <th>当前状态</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.length ? rows.map((r, idx) => `
+              <tr>
+                <td class="c">${idx + 1}</td>
+                <td class="c"><strong>${esc(r.factory_name)}</strong></td>
+                <td class="c"><strong>${esc(r.fabric_name)}</strong>${r.color ? ` · ${esc(r.color)}` : ""}<br><span style="font-size:11px">${esc(r.lot_no)}${r.supplier_name ? ` (${esc(r.supplier_name)})` : ""}</span></td>
+                <td class="c">${esc(r.in_date || "-")}</td>
+                <td class="r">${fmtNum(r.in_meters)}</td>
+                <td class="c">${esc(r.throw_date || "未投坯")}</td>
+                <td class="r">${fmtNum(r.throw_meters)}</td>
+                <td class="r">${r.output_meters > 0 ? `${fmtNum(r.output_meters)}米<br><span style="font-size:10.5px">耗 ${r.loss_rate}%</span>` : "-"}</td>
+                <td class="r">${fmtNum(r.out_meters)}</td>
+                <td class="r" style="${r.remaining_meters > 0.01 ? "font-weight:700;background:#fff8e6" : ""}">${fmtNum(r.remaining_meters)}</td>
+                <td class="c" style="font-size:11px">${esc(r.status_label)}</td>
+              </tr>`).join("") : `<tr><td colspan="11" class="c" style="padding:24px">当前筛选条件下暂无染厂存布记录</td></tr>`}
+            <tr style="font-weight:700;background:#f7f7f7">
+              <td class="c" colspan="4">合 计（共 ${rows.length} 条 · 其中 ${s.remaining_count || 0} 条仍有留存）</td>
+              <td class="r">${fmtNum(s.total_in_meters)}</td>
+              <td class="c">-</td>
+              <td class="r">${fmtNum(s.total_throw_meters)}</td>
+              <td class="r">${fmtNum(s.total_output_meters)}米</td>
+              <td class="r">${fmtNum(s.total_out_meters)}</td>
+              <td class="r" style="background:#fff3cd">${fmtNum(s.total_remaining_meters)}</td>
+              <td class="c">余 ≈${fmtNum(s.total_remaining_yards)}码</td>
+            </tr>
+          </tbody>
+        </table>
+      `;
+
+    openModal(`
+      <div class="modal-head no-print">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <h3>${docTitle}（防留布核对打印）</h3>
+          <div class="seg-tabs">
+            <button type="button" class="seg-tab ${!isFinish ? "active" : ""}" onclick="openFactoryLedgerPrintModal('dye', '', '', ${onlyRemaining})">染厂存布明细</button>
+            <button type="button" class="seg-tab ${isFinish ? "active" : ""}" onclick="openFactoryLedgerPrintModal('finish', '', '', ${onlyRemaining})">后整厂存布明细</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <a class="btn btn-sm btn-outline" href="${csvUrl}">导出 Excel (CSV)</a>
+          <button type="button" class="btn btn-sm btn-navy" onclick="window.print()">确认打印 / 存 PDF</button>
+          <button type="button" class="link-btn" onclick="closeModal()">✕</button>
+        </div>
+      </div>
+
+      <div class="no-print" style="padding:10px 18px;background:#f8fafc;border-bottom:1px solid var(--border);display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12.5px">
+        <label>指定${factoryLabel}：
+          <select class="input-xs" id="flFactorySel" onchange="reloadFactoryLedgerModal('${data.type}')">
+            <option value="">全部${factoryLabel} (${(data.factories || []).length})</option>
+            ${(data.factories || []).map((fn) => `<option value="${esc(fn)}" ${factory === fn ? "selected" : ""}>${esc(fn)}</option>`).join("")}
+          </select>
+        </label>
+        <label>品名筛选：
+          <select class="input-xs" id="flFabricSel" onchange="reloadFactoryLedgerModal('${data.type}')">
+            <option value="">全部品名 (${(data.fabrics || []).length})</option>
+            ${(data.fabrics || []).map((fn) => `<option value="${esc(fn)}" ${fabric === fn ? "selected" : ""}>${esc(fn)}</option>`).join("")}
+          </select>
+        </label>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+          <input type="checkbox" id="flOnlyRemChk" ${onlyRemaining ? "checked" : ""} onchange="reloadFactoryLedgerModal('${data.type}')" />
+          <span>只看当前仍有留存（余库存 &gt; 0）</span>
+        </label>
+        <span class="muted" style="margin-left:auto">建议横向（Landscape）打印 A4 纸，发给厂家仓管签字核对</span>
+      </div>
+
+      <div class="modal-body print-desk">
+        <div class="slip-paper ledger-paper">
+          <div class="slip-company">石狮市众裕布料商行</div>
+          <div class="slip-subtitle">${docTitle}</div>
+          <div class="slip-meta">
+            <div>
+              <div>对账${factoryLabel}：<strong>${esc(factory || `全部${factoryLabel}`)}</strong>${fabric ? `　　品名：<strong>${esc(fabric)}</strong>` : ""}</div>
+              <div>统计范围：${esc(periodLabel)}${onlyRemaining ? "（仅列当前仍有留存库存）" : "（全部流转记录）"}</div>
+            </div>
+            <div style="text-align:right">
+              <div>核对打印日期：${todayStr()}</div>
+              <div>单据状态：防留布存货核对单</div>
+            </div>
+          </div>
+
+          ${kpiHtml}
+          ${tableHtml}
+
+          <div class="ledger-sign-footer">
+            <div style="margin-bottom:10px">核对说明：请贵厂仓管按本明细表逐批核对当前实际留存我司的白坯 / 成品布匹数量；如有损耗异常或出入库差异，请当场书面注明。</div>
+            <div class="ledger-sign-row">
+              <span>我司核对人：____________________</span>
+              <span>${factoryLabel}仓管 / 负责人签字盖章：____________________</span>
+              <span>确认日期：____年__月__日</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `, "modal-xl");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+window.reloadFactoryLedgerModal = function (kind) {
+  const fac = document.getElementById("flFactorySel")?.value || "";
+  const fab = document.getElementById("flFabricSel")?.value || "";
+  const onlyRem = Boolean(document.getElementById("flOnlyRemChk")?.checked);
+  openFactoryLedgerPrintModal(kind, fac, fab, onlyRem);
+};
 
 document.getElementById("btnRefresh").addEventListener("click", async () => {
   closePopovers();
