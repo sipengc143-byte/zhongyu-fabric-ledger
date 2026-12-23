@@ -952,6 +952,7 @@ input:disabled { background: #f5f5f7; color: var(--muted); }
   animation: modalIn 180ms var(--ease);
 }
 .modal.modal-lg { max-width: 980px; }
+.modal.wide { max-width: 1060px; }
 .modal.modal-xl { max-width: 1140px; }
 
 .modal-head {
