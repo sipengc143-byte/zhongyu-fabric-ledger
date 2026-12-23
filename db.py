@@ -260,6 +260,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             order_id INTEGER NOT NULL,
             dye_lot_id INTEGER,
+            grey_purchase_id INTEGER,
             lot_no TEXT DEFAULT '',
             warehouse_id INTEGER,
             fabric_name TEXT NOT NULL,
@@ -366,6 +367,10 @@ def init_db():
     fs_cols = {r[1] for r in cur.execute("PRAGMA table_info(finishing_steps)").fetchall()}
     if "roll_details" not in fs_cols:
         cur.execute("ALTER TABLE finishing_steps ADD COLUMN roll_details TEXT DEFAULT ''")
+
+    si_cols = {r[1] for r in cur.execute("PRAGMA table_info(sales_items)").fetchall()}
+    if "grey_purchase_id" not in si_cols:
+        cur.execute("ALTER TABLE sales_items ADD COLUMN grey_purchase_id INTEGER")
 
     # Migrate legacy '加工厂临时库' into explicit '染厂仓' / '后整仓'
     cur.execute(

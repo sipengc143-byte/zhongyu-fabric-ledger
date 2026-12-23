@@ -1315,7 +1315,7 @@ async function renderSales(el) {
                 <td>${esc(o.date)}</td>
                 <td><strong>${esc(o.customer_name)}</strong></td>
                 <td>${esc(o.salesperson_name || "-")}</td>
-                <td>${(o.items || []).map((i) => `${esc(i.fabric_name)}${i.color ? ` <span class="tag tag-gray">${esc(i.color)}</span>` : ""}${i.lot_no ? ` <span class="tag tag-navy">${esc(i.lot_no)}</span>` : ""}`).join("<br>")}</td>
+                <td>${(o.items || []).map((i) => `${esc(i.fabric_name)}${i.color ? ` <span class="tag ${i.grey_purchase_id || i.color === "白坯" ? "tag-warn" : "tag-gray"}">${esc(i.color)}</span>` : ""}${i.lot_no ? ` <span class="tag tag-navy">${esc(i.lot_no)}</span>` : ""}`).join("<br>")}</td>
                 <td class="num">${fmtNum(o.total_qty)}${esc(o.unit)}<div class="muted">${o.total_rolls > 0 ? `${fmtNum(o.total_rolls)}支` : (o.status === "待发货" ? "待配缸" : "-")}</div></td>
                 <td class="num"><strong>${fmtMoney(o.total_amount)}</strong></td>
                 <td class="num ${o.status === "已出库" ? (o.gross_profit >= 0 ? "text-emerald" : "text-rose") : "muted"}">${o.status === "已出库" ? fmtMoney(o.gross_profit) : "待发核算"}</td>
@@ -1431,8 +1431,11 @@ window.openSalePrintPreview = function (order, paidAmt = 0, unpaidAmt = 0, useOv
   const rowsHtml = items.map((it, idx) => {
     const nums = parseRollNumbers(it.roll_details);
     const rollCount = Number(it.rolls || 0) || nums.length || (Number(it.quantity || 0) > 0 ? 1 : 0);
+    const isGreyItem = Boolean(it.grey_purchase_id) || ["白坯", "白胚"].includes(String(it.color || "").trim());
     const remarkText = (it.process_desc || "").trim()
-      || (it.lot_no ? (String(it.lot_no).startsWith("缸号") ? it.lot_no : `缸号${it.lot_no}`) : "");
+      || (isGreyItem
+        ? (it.lot_no ? `白坯 ${it.lot_no}` : "白坯")
+        : (it.lot_no ? (String(it.lot_no).startsWith("缸号") ? it.lot_no : `缸号${it.lot_no}`) : ""));
 
     // Split every 10 rolls into continuation sub-rows matching the exact standard slip photo!
     const chunks = [];
@@ -3465,16 +3468,54 @@ window.deleteStatementEntry = async function (type, id, partnerName, partnerType
 };
 
 // ==================== 9. SALE MODAL (先填客户订单 → 下方实时展示可调用库存现货并一键配发) ====================
+function _normalizeGreyStockItem(g) {
+  const m = Number(g.meters || 0);
+  const rem = Number(g.remaining_meters != null ? g.remaining_meters : Math.max(0, m - Number(g.used_meters || 0)));
+  const uc = m > 0 ? Math.round((Number(g.amount || 0) / m) * 10000) / 10000 : Number(g.unit_price || 0);
+  return {
+    id: g.id,
+    key: `gp:${g.id}`,
+    is_grey: true,
+    grey_purchase_id: g.id,
+    dye_lot_id: null,
+    lot_no: g.bill_no,
+    fabric_name: g.fabric_name,
+    color: "白坯",
+    supplier_name: g.supplier_name || "",
+    warehouse_name: g.warehouse_name || "主库",
+    warehouse_type: "白坯仓",
+    stock_meters: Math.round(rem * 100) / 100,
+    unit_cost: uc,
+    roll_details: "",
+  };
+}
+
+function _normalizeLotStockItem(l) {
+  return {
+    ...l,
+    key: `lot:${l.id}`,
+    is_grey: false,
+    grey_purchase_id: null,
+    dye_lot_id: l.id,
+  };
+}
+
 window.openSaleModal = async function () {
-  const lotRes = await api("/api/dye-lots?status=在售");
-  const lots = (lotRes.lots || []).filter((l) => l.stock_meters > 0.01);
+  const [lotRes, greyRes] = await Promise.all([api("/api/dye-lots?status=在售"), api("/api/grey-inventory")]);
+  const lots = (lotRes.lots || []).filter((l) => l.stock_meters > 0.01).map(_normalizeLotStockItem);
+  const greyItems = (greyRes.items || []).filter((g) => Number(g.remaining_meters || 0) > 0.01).map(_normalizeGreyStockItem);
   app._saleLots = lots;
+  app._saleGreyItems = greyItems;
   app._saleAllocState = {};
 
   openModal(`
     <div class="modal-head">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
         <h3>新建销售单</h3>
+        <div class="seg-tabs">
+          <button type="button" class="seg-tab active" id="saleKindFinished" onclick="setSaleKind('成品')">色布 / 成品</button>
+          <button type="button" class="seg-tab" id="saleKindGrey" onclick="setSaleKind('白坯')">白坯直售</button>
+        </div>
         <div class="seg-tabs">
           <button type="button" class="seg-tab active" id="saleUnitM" onclick="setSaleUnit('米')">按米计价</button>
           <button type="button" class="seg-tab" id="saleUnitY" onclick="setSaleUnit('码')">按码计价</button>
@@ -3484,6 +3525,7 @@ window.openSaleModal = async function () {
     </div>
     <form class="modal-body" id="saleOrderForm" onsubmit="submitSaleOrder(event)">
       <input type="hidden" name="unit" value="米" />
+      <input type="hidden" name="sale_kind" value="成品" />
       <div class="form-grid-4">
         <div class="form-row">
           <label>客户 *</label>
@@ -3498,7 +3540,7 @@ window.openSaleModal = async function () {
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:center;margin:6px 0 8px">
-        <strong style="font-size:13.5px;color:var(--text)">1. 客户下单明细（选品名、录每支细码自动算匹数和总数量）</strong>
+        <strong style="font-size:13.5px;color:var(--text)" id="saleStep1Title">1. 客户下单明细（选品名、录每支细码自动算匹数和总数量）</strong>
         <button type="button" class="btn btn-xs btn-outline" onclick="addSaleRow()">＋ 加一行品名</button>
       </div>
       <div class="table-wrap">
@@ -3506,7 +3548,7 @@ window.openSaleModal = async function () {
           <thead>
             <tr>
               <th style="width:168px">品名 *</th>
-              <th style="width:78px">颜色</th>
+              <th style="width:78px">颜色/类型</th>
               <th style="min-width:230px">每支明细码数（空格/顿号/回车隔开，自动算匹数总数）</th>
               <th style="width:56px">匹数</th>
               <th style="width:86px">总数量 *</th>
@@ -3523,7 +3565,7 @@ window.openSaleModal = async function () {
       <div style="margin-top:16px;padding:14px 16px;background:#fafafa;border:0.5px solid var(--border);border-radius:12px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
           <div>
-            <strong style="font-size:13.5px;color:var(--text)">2. 可调用的库存现货（按上方品名与色泽自动匹配）</strong>
+            <strong style="font-size:13.5px;color:var(--text)" id="saleStep2Title">2. 可调用的库存现货（按上方品名与色泽自动匹配）</strong>
             <div class="muted" style="font-size:12px;margin-top:2px" id="saleCallableSummary">请先在上方选择品名和订购数量，系统将自动列出各仓库可调用现货</div>
           </div>
           <div style="display:flex;gap:6px;flex-shrink:0">
@@ -3549,6 +3591,30 @@ window.openSaleModal = async function () {
   addSaleRow();
 };
 
+window.setSaleKind = function (kind) {
+  const f = document.getElementById("saleOrderForm");
+  if (!f) return;
+  f.sale_kind.value = kind;
+  document.getElementById("saleKindFinished")?.classList.toggle("active", kind === "成品");
+  document.getElementById("saleKindGrey")?.classList.toggle("active", kind === "白坯");
+  const t2 = document.getElementById("saleStep2Title");
+  if (t2) {
+    t2.textContent = kind === "白坯"
+      ? "2. 可调用的白坯库存现货（勾选出库将自动扣减白坯库存）"
+      : "2. 可调用的库存现货（按上方品名与色泽自动匹配）";
+  }
+  f.querySelectorAll("#saleRowsBody tr").forEach((tr) => {
+    const colEl = tr.querySelector(".sr-color");
+    if (!colEl) return;
+    if (kind === "白坯") {
+      if (!colEl.value.trim()) colEl.value = "白坯";
+    } else if (["白坯", "白胚"].includes(colEl.value.trim())) {
+      colEl.value = "";
+    }
+  });
+  recalcSalePreview();
+};
+
 window.setSaleUnit = function (u) {
   const f = document.getElementById("saleOrderForm");
   if (!f) return;
@@ -3565,12 +3631,14 @@ window.onSaleCustomerChange = function (name) {
   }
 };
 window.addSaleRow = function () {
+  const f = document.getElementById("saleOrderForm");
+  const isGrey = f && f.sale_kind && f.sale_kind.value === "白坯";
   const tbody = document.getElementById("saleRowsBody");
-  const fabricOpts = getFabricOptions(app._saleLots);
+  const fabricOpts = getFabricOptions([...(app._saleLots || []), ...(app._saleGreyItems || [])]);
   const tr = document.createElement("tr");
   tr.innerHTML = `
     <td>${renderComboInput({ className: "sr-fabric", placeholder: "选择或输入品名", required: true, options: fabricOpts, width: "160px", oninput: "recalcSalePreview()", onchange: "recalcSalePreview()" })}</td>
-    <td><input class="sr-color" style="width:72px" placeholder="颜色" oninput="recalcSalePreview()" /></td>
+    <td><input class="sr-color" style="width:72px" value="${isGrey ? "白坯" : ""}" placeholder="${isGrey ? "白坯" : "颜色/白坯"}" oninput="recalcSalePreview()" /></td>
     <td>
       <textarea class="roll-details-area sr-details" rows="2" placeholder="选填每支码数，如：131 133 128 122 131..." oninput="onSaleRowDetailsInput(this)"></textarea>
       <div class="sr-details-hint muted" style="font-size:11px;margin-top:2px">先接单可留空直接填总数量</div>
@@ -3579,7 +3647,7 @@ window.addSaleRow = function () {
     <td><input class="sr-qty" type="number" step="0.01" style="width:82px" required placeholder="数量" oninput="recalcSalePreview()" /></td>
     <td><input class="sr-price" type="number" step="0.01" style="width:72px" required placeholder="元" oninput="recalcSalePreview()" /></td>
     <td class="num sr-amt"><strong>0.00</strong></td>
-    <td><input class="sr-remark" style="width:88px" placeholder="如 缸号4032" /></td>
+    <td><input class="sr-remark" style="width:88px" placeholder="${isGrey ? "如 白坯直售" : "如 缸号4032"}" /></td>
     <td><button type="button" class="link-btn" onclick="this.closest('tr').remove();recalcSalePreview()">✕</button></td>
   `;
   tbody.appendChild(tr);
@@ -3621,30 +3689,36 @@ function _getSaleOrderRows() {
 function _getMatchedSaleStockEntries() {
   const f = document.getElementById("saleOrderForm");
   const unit = (f && f.unit.value) || "米";
+  const saleKind = (f && f.sale_kind && f.sale_kind.value) || "成品";
   const rows = _getSaleOrderRows().filter((r) => r.fab);
   const lots = app._saleLots || [];
-  const seenLot = new Set();
+  const greys = app._saleGreyItems || [];
+  const seenKey = new Set();
   const matched = [];
   rows.forEach((r) => {
     const fabKey = r.fab.toLowerCase();
     const colKey = r.col.toLowerCase();
-    lots.forEach((l) => {
-      if (seenLot.has(l.id)) return;
-      if ((l.fabric_name || "").trim().toLowerCase() === fabKey && (!colKey || (l.color || "").trim().toLowerCase() === colKey)) {
-        seenLot.add(l.id);
+    const wantGrey = saleKind === "白坯" || colKey === "白坯" || colKey === "白胚";
+    const pool = wantGrey ? greys : lots;
+    pool.forEach((l) => {
+      if (seenKey.has(l.key)) return;
+      const fabOk = (l.fabric_name || "").trim().toLowerCase() === fabKey;
+      const colOk = wantGrey ? true : (!colKey || (l.color || "").trim().toLowerCase() === colKey);
+      if (fabOk && colOk) {
+        seenKey.add(l.key);
         const maxInUnit = unit === "码" ? Math.floor((l.stock_meters / YARD_TO_METER) * 100) / 100 : l.stock_meters;
-        matched.push({ lot: l, rowIdx: r.idx, orderRow: r, maxInUnit });
+        matched.push({ lot: l, key: l.key, rowIdx: r.idx, orderRow: r, maxInUnit });
       }
     });
   });
   return matched;
 }
 
-window.toggleSaleAllocCheck = function (lotId, checked) {
-  const entry = _getMatchedSaleStockEntries().find((e) => e.lot.id === lotId);
+window.toggleSaleAllocCheck = function (stockKey, checked) {
+  const entry = _getMatchedSaleStockEntries().find((e) => e.key === stockKey);
   const lotDet = (entry && entry.lot.roll_details || "").trim();
   const lotNums = parseRollNumbers(lotDet);
-  const st = app._saleAllocState[lotId] || { checked: false, qty: 0, rolls: lotNums.length, details: lotDet };
+  const st = app._saleAllocState[stockKey] || { checked: false, qty: 0, rolls: lotNums.length, details: lotDet };
   st.checked = checked;
   if (checked && !st.details && lotDet) {
     st.details = lotDet;
@@ -3653,7 +3727,7 @@ window.toggleSaleAllocCheck = function (lotId, checked) {
   if (checked && !(st.qty > 0)) {
     if (entry) {
       const otherUsed = Object.entries(app._saleAllocState)
-        .filter(([id, s]) => Number(id) !== lotId && s.checked && s.rowIdx === entry.rowIdx)
+        .filter(([k, s]) => k !== stockKey && s.checked && s.rowIdx === entry.rowIdx)
         .reduce((sum, [, s]) => sum + Number(s.qty || 0), 0);
       const remNeed = Math.max(0, Math.round((entry.orderRow.qty - otherUsed) * 100) / 100);
       const detSum = lotNums.length ? Math.round(lotNums.reduce((a, b) => a + Number(b), 0) * 100) / 100 : 0;
@@ -3665,20 +3739,20 @@ window.toggleSaleAllocCheck = function (lotId, checked) {
       st.rowIdx = entry.rowIdx;
     }
   }
-  app._saleAllocState[lotId] = st;
+  app._saleAllocState[stockKey] = st;
   recalcSalePreview();
 };
 
-window.onSaleAllocQtyInput = function (lotId, val) {
-  const st = app._saleAllocState[lotId] || { checked: true, qty: 0, rolls: 0, details: "" };
+window.onSaleAllocQtyInput = function (stockKey, val) {
+  const st = app._saleAllocState[stockKey] || { checked: true, qty: 0, rolls: 0, details: "" };
   st.qty = Number(val || 0);
   if (st.qty > 0) st.checked = true;
-  app._saleAllocState[lotId] = st;
+  app._saleAllocState[stockKey] = st;
   _updateSaleBottomSummary();
 };
 
-window.onSaleAllocDetailsInput = function (lotId, textarea) {
-  const st = app._saleAllocState[lotId] || { checked: true, qty: 0, rolls: 0, details: "" };
+window.onSaleAllocDetailsInput = function (stockKey, textarea) {
+  const st = app._saleAllocState[stockKey] || { checked: true, qty: 0, rolls: 0, details: "" };
   st.details = textarea.value;
   const nums = parseRollNumbers(textarea.value);
   const tr = textarea.closest("tr");
@@ -3693,13 +3767,13 @@ window.onSaleAllocDetailsInput = function (lotId, textarea) {
   } else {
     if (hint) hint.textContent = "每支码数(空格/顿号隔开)";
   }
-  app._saleAllocState[lotId] = st;
+  app._saleAllocState[stockKey] = st;
   _updateSaleBottomSummary();
 };
 
 window.autoSelectAllSaleStock = function () {
   const matched = _getMatchedSaleStockEntries();
-  if (!matched.length) return toast("当前没有匹配该品名色泽的在售现货");
+  if (!matched.length) return toast("当前没有匹配该品名的在售库存现货");
   const usedByRow = {};
   matched.forEach((e) => {
     const need = Number(e.orderRow.qty || 0);
@@ -3709,18 +3783,18 @@ window.autoSelectAllSaleStock = function () {
       const lotDet = (e.lot.roll_details || "").trim();
       const lotNums = parseRollNumbers(lotDet);
       const take = Math.min(rem, e.maxInUnit);
-      const prev = app._saleAllocState[e.lot.id] || { rolls: lotNums.length, details: lotDet };
+      const prev = app._saleAllocState[e.key] || { rolls: lotNums.length, details: lotDet };
       if (!prev.details && lotDet) {
         prev.details = lotDet;
         prev.rolls = lotNums.length;
       }
-      app._saleAllocState[e.lot.id] = { ...prev, checked: true, qty: take, rowIdx: e.rowIdx };
+      app._saleAllocState[e.key] = { ...prev, checked: true, qty: take, rowIdx: e.rowIdx };
       usedByRow[e.rowIdx] = Math.round((already + take) * 100) / 100;
     } else {
       const lotDet = (e.lot.roll_details || "").trim();
       const lotNums = parseRollNumbers(lotDet);
-      const prev = app._saleAllocState[e.lot.id] || { rolls: lotNums.length, details: lotDet };
-      app._saleAllocState[e.lot.id] = { ...prev, checked: false, qty: 0, rowIdx: e.rowIdx };
+      const prev = app._saleAllocState[e.key] || { rolls: lotNums.length, details: lotDet };
+      app._saleAllocState[e.key] = { ...prev, checked: false, qty: 0, rowIdx: e.rowIdx };
     }
   });
   recalcSalePreview();
@@ -3750,7 +3824,7 @@ function _updateSaleBottomSummary() {
   const totalAvail = Math.round(matched.reduce((s, e) => s + e.maxInUnit, 0) * 100) / 100;
   let allocQty = 0, allocAmt = 0, allocCost = 0;
   matched.forEach((e) => {
-    const st = app._saleAllocState[e.lot.id];
+    const st = app._saleAllocState[e.key];
     if (st && st.checked && Number(st.qty || 0) > 0) {
       const q = Number(st.qty);
       const m = unit === "码" ? q * YARD_TO_METER : q;
@@ -3767,7 +3841,7 @@ function _updateSaleBottomSummary() {
     if (!rows.some((r) => r.fab)) {
       sumEl.textContent = "请先在上方选择品名和订购数量，系统将自动列出各仓库可调用现货";
     } else if (!matched.length) {
-      sumEl.innerHTML = `<span class="text-orange">当前各仓库暂无匹配的在售现货</span> · 全部 <strong>${fmtNum(orderQty)}${esc(unit)}</strong> 保存为「待备货订单」（不计应收），后续采购投坯后再配缸发货`;
+      sumEl.innerHTML = `<span class="text-orange">当前各仓库暂无匹配的现货库存</span> · 全部 <strong>${fmtNum(orderQty)}${esc(unit)}</strong> 保存为「待备货订单」（不计应收），后续补货后再配货发货`;
     } else {
       sumEl.innerHTML = `匹配到 <strong>${matched.length} 笔现货（共 ${fmtNum(totalAvail)}${esc(unit)}）</strong> · 本次已选调用 <strong class="text-navy">${fmtNum(allocQty)}${esc(unit)}</strong> · 剩余缺口 <strong class="${remPending > 0.01 ? "text-orange" : "text-emerald"}">${fmtNum(remPending)}${esc(unit)}</strong>`;
     }
@@ -3782,7 +3856,7 @@ function _updateSaleBottomSummary() {
         ? `本次先发现货 <strong>${fmtNum(allocQty)}${esc(unit)}</strong>（¥${fmtMoney(allocAmt)} · 毛利 <strong class="${profit >= 0 ? "text-emerald" : "text-rose"}">¥${fmtMoney(profit)}</strong>），余 <strong class="text-orange">${fmtNum(remPending)}${esc(unit)}</strong> 自动留待备货`
         : `本次全部现货出库 <strong>${fmtNum(allocQty)}${esc(unit)}</strong>（¥${fmtMoney(allocAmt)} · 成本 ¥${fmtMoney(allocCost)} · 毛利 <strong class="${profit >= 0 ? "text-emerald" : "text-rose"}">¥${fmtMoney(profit)}</strong>）`;
     } else {
-      liveEl.innerHTML = `待备货订单预计 <strong>¥${fmtMoney(orderAmt)}</strong>（暂不扣库存、不计应收，货好后再配缸发货）`;
+      liveEl.innerHTML = `待备货订单预计 <strong>¥${fmtMoney(orderAmt)}</strong>（暂不扣库存、不计应收，货好后再配货发货）`;
     }
   }
 }
@@ -3804,7 +3878,7 @@ window.recalcSalePreview = function () {
               <tr>
                 <th style="width:40px">调用</th>
                 <th>所在仓库</th>
-                <th>缸号</th>
+                <th>缸号 / 白坯批次</th>
                 <th>品名 / 色泽</th>
                 <th class="num">可调最大库存</th>
                 <th class="num">单位成本</th>
@@ -3817,25 +3891,25 @@ window.recalcSalePreview = function () {
                 const l = e.lot;
                 const lotDet = (l.roll_details || "").trim();
                 const lotNums = parseRollNumbers(lotDet);
-                const st = app._saleAllocState[l.id] || { checked: false, qty: e.maxInUnit, rolls: lotNums.length, details: lotDet, rowIdx: e.rowIdx };
+                const st = app._saleAllocState[e.key] || { checked: false, qty: e.maxInUnit, rolls: lotNums.length, details: lotDet, rowIdx: e.rowIdx };
                 st.rowIdx = e.rowIdx;
-                app._saleAllocState[l.id] = st;
+                app._saleAllocState[e.key] = st;
                 const over = st.checked && Number(st.qty || 0) > e.maxInUnit + 0.01;
                 const allocNums = parseRollNumbers(st.details);
                 return `
                   <tr>
-                    <td><input type="checkbox" ${st.checked ? "checked" : ""} onchange="toggleSaleAllocCheck(${l.id}, this.checked)" /></td>
-                    <td><span class="tag ${l.warehouse_type === "后整仓" ? "tag-warn" : l.warehouse_type === "染厂仓" ? "tag-navy" : "tag-ok"}">${esc(l.warehouse_name)}</span></td>
-                    <td><code>${esc(l.lot_no)}</code></td>
-                    <td><strong>${esc(l.fabric_name)}</strong> ${l.color ? `<span class="tag tag-gray">${esc(l.color)}</span>` : ""}</td>
+                    <td><input type="checkbox" ${st.checked ? "checked" : ""} onchange="toggleSaleAllocCheck('${esc(e.key)}', this.checked)" /></td>
+                    <td><span class="tag ${l.is_grey ? "tag-warn" : l.warehouse_type === "后整仓" ? "tag-warn" : l.warehouse_type === "染厂仓" ? "tag-navy" : "tag-ok"}">${l.is_grey ? `白坯 · ${esc(l.warehouse_name)}` : esc(l.warehouse_name)}</span></td>
+                    <td><code>${esc(l.lot_no)}</code>${l.is_grey && l.supplier_name ? `<div class="muted" style="font-size:11px">${esc(l.supplier_name)}</div>` : ""}</td>
+                    <td><strong>${esc(l.fabric_name)}</strong> ${l.color ? `<span class="tag ${l.is_grey ? "tag-warn" : "tag-gray"}">${esc(l.color)}</span>` : ""}</td>
                     <td class="num text-navy"><strong>${fmtNum(e.maxInUnit)} ${esc(unit)}</strong>${unit === "码" ? `<div class="muted">${fmtNum(l.stock_meters)}米</div>` : ""}</td>
                     <td class="num muted">¥${Number(l.unit_cost || 0).toFixed(2)}/米</td>
                     <td>
-                      <textarea class="roll-details-area" rows="2" placeholder="如：131 133 128 122..." oninput="onSaleAllocDetailsInput(${l.id}, this)">${esc(st.details || "")}</textarea>
+                      <textarea class="roll-details-area" rows="2" placeholder="如：131 133 128 122..." oninput="onSaleAllocDetailsInput('${esc(e.key)}', this)">${esc(st.details || "")}</textarea>
                       <div class="sa-details-hint muted" style="font-size:11px;margin-top:2px">${allocNums.length ? `<span class="text-navy"><strong>${allocNums.length} 匹</strong> · 合计 ${fmtNum(st.qty)}</span>` : "每支码数(空格/顿号隔开)"}</div>
                     </td>
                     <td>
-                      <input type="number" step="0.01" class="input-xs sa-qty" style="width:94px" value="${st.checked ? st.qty : ""}" placeholder="最多${fmtNum(e.maxInUnit)}" oninput="onSaleAllocQtyInput(${l.id}, this.value)" />
+                      <input type="number" step="0.01" class="input-xs sa-qty" style="width:94px" value="${st.checked ? st.qty : ""}" placeholder="最多${fmtNum(e.maxInUnit)}" oninput="onSaleAllocQtyInput('${esc(e.key)}', this.value)" />
                       ${over ? `<div class="text-rose" style="font-size:11px">超库存</div>` : ""}
                     </td>
                   </tr>`;
@@ -3855,14 +3929,14 @@ window.previewDraftSaleOrder = function () {
   const unit = f.unit.value || "米";
   const matched = _getMatchedSaleStockEntries();
   const checkedAlloc = matched.filter((e) => {
-    const st = app._saleAllocState[e.lot.id];
+    const st = app._saleAllocState[e.key];
     return st && st.checked && Number(st.qty || 0) > 0;
   });
   let items = [];
   let totalAmt = 0;
   if (checkedAlloc.length) {
     checkedAlloc.forEach((e) => {
-      const st = app._saleAllocState[e.lot.id];
+      const st = app._saleAllocState[e.key];
       const qty = Number(st.qty || 0);
       const price = Number(e.orderRow.price || 0);
       const amt = Math.round(qty * price * 100) / 100;
@@ -3870,6 +3944,7 @@ window.previewDraftSaleOrder = function () {
       const details = (st.details || "").trim() || (checkedAlloc.filter((x) => x.rowIdx === e.rowIdx).length === 1 ? e.orderRow.details : "");
       const rolls = Number(st.rolls || 0) || parseRollNumbers(details).length || e.orderRow.rolls || 0;
       items.push({
+        grey_purchase_id: e.lot.is_grey ? e.lot.id : null,
         fabric_name: e.lot.fabric_name,
         color: e.lot.color || e.orderRow.col,
         roll_details: details,
@@ -3919,6 +3994,7 @@ window.submitSaleOrder = async function (e) {
   const rows = _getSaleOrderRows();
   const items = rows.map((r) => ({
     dye_lot_id: null,
+    grey_purchase_id: null,
     fabric_name: r.fab,
     color: r.col,
     process_desc: r.remark || "",
@@ -3930,11 +4006,11 @@ window.submitSaleOrder = async function (e) {
 
   const matched = _getMatchedSaleStockEntries();
   const checkedAlloc = matched.filter((e) => {
-    const st = app._saleAllocState[e.lot.id];
+    const st = app._saleAllocState[e.key];
     return st && st.checked && Number(st.qty || 0) > 0;
   });
   for (const e of checkedAlloc) {
-    const st = app._saleAllocState[e.lot.id];
+    const st = app._saleAllocState[e.key];
     if (Number(st.qty) > e.maxInUnit + 0.01) {
       return toast(`${e.lot.warehouse_name} (${e.lot.lot_no}) 调用数量超出可调余布（最多 ${fmtNum(e.maxInUnit)}${unit}）`);
     }
@@ -3959,16 +4035,17 @@ window.submitSaleOrder = async function (e) {
     const wantPrint = f.dataset.printAfter === "1";
     let printOrderId = res.id;
 
-    // 2. If user checked ready-stock lots in section 2, immediately ship those lots!
+    // 2. If user checked ready-stock lots or grey batches in section 2, immediately ship them!
     if (checkedAlloc.length) {
       const itemIds = res.item_ids || [];
       const shipItems = checkedAlloc.map((e) => {
-        const st = app._saleAllocState[e.lot.id];
+        const st = app._saleAllocState[e.key];
         const inheritedDetails = (st.details || "").trim() || (checkedAlloc.filter((x) => x.rowIdx === e.rowIdx).length === 1 ? e.orderRow.details : "");
         const inheritedRolls = Number(st.rolls || 0) || parseRollNumbers(inheritedDetails).length || e.orderRow.rolls || 0;
         return {
           source_item_id: itemIds[e.rowIdx] || null,
-          dye_lot_id: e.lot.id,
+          dye_lot_id: e.lot.is_grey ? null : e.lot.id,
+          grey_purchase_id: e.lot.is_grey ? e.lot.id : null,
           fabric_name: e.lot.fabric_name,
           color: e.lot.color || e.orderRow.col,
           process_desc: e.orderRow.remark || "",
@@ -4007,15 +4084,20 @@ window.submitSaleOrder = async function (e) {
   } catch (err) { toast(err.message); }
 };
 
-// ==================== 9B. 配缸分批发货弹窗 (BATCH ALLOCATE & SHIP) ====================
+// ==================== 9B. 配缸 / 白坯分批发货弹窗 (BATCH ALLOCATE & SHIP) ====================
 window.openShipSaleModal = async function (orderId) {
   try {
-    const [salesRes, lotRes] = await Promise.all([api("/api/sales"), api("/api/dye-lots?status=在售")]);
+    const [salesRes, lotRes, greyRes] = await Promise.all([
+      api("/api/sales"),
+      api("/api/dye-lots?status=在售"),
+      api("/api/grey-inventory"),
+    ]);
     const order = (salesRes.orders || []).find((o) => o.id === orderId);
     if (!order) return toast("未找到该待发货订单");
-    const lots = (lotRes.lots || []).filter((l) => l.stock_meters > 0.01);
+    const lots = (lotRes.lots || []).filter((l) => l.stock_meters > 0.01).map(_normalizeLotStockItem);
+    const greys = (greyRes.items || []).filter((g) => Number(g.remaining_meters || 0) > 0.01).map(_normalizeGreyStockItem);
     app._shipOrder = order;
-    app._shipLots = lots;
+    app._shipLots = [...lots, ...greys];
 
     const orderAvailM = Number(order.avail_ready_m || 0);
     const orderShortM = Number(order.shortage_m || 0);
@@ -4064,20 +4146,37 @@ window.openShipSaleModal = async function (orderId) {
   } catch (err) { toast(err.message); }
 };
 
-function buildShipLotOptionsHtml(lots, fab, col, selectedId = null) {
+function buildShipLotOptionsHtml(lots, fab, col, selectedKey = null) {
   const fabKey = (fab || "").trim().toLowerCase();
   const colKey = (col || "").trim().toLowerCase();
-  const fmtOpt = (l) => `<option value="${l.id}" ${selectedId === l.id ? "selected" : ""}>${esc(l.fabric_name)}${l.color ? ` ${esc(l.color)}` : ""} · 余${fmtNum(l.stock_meters)}米 · ${esc(l.warehouse_name)} [${esc(l.lot_no)}]</option>`;
-  const exact = fabKey
-    ? lots.filter((l) => (l.fabric_name || "").trim().toLowerCase() === fabKey && (!colKey || (l.color || "").trim().toLowerCase() === colKey))
-    : lots;
+  const wantGrey = colKey === "白坯" || colKey === "白胚";
+  const fmtOpt = (l) => `<option value="${esc(l.key)}" ${selectedKey === l.key ? "selected" : ""}>${l.is_grey ? "[白坯] " : ""}${esc(l.fabric_name)}${!l.is_grey && l.color ? ` ${esc(l.color)}` : ""} · 余${fmtNum(l.stock_meters)}米 · ${esc(l.warehouse_name)} [${esc(l.lot_no)}]</option>`;
+
+  const exactFinished = wantGrey
+    ? []
+    : (fabKey
+        ? lots.filter((l) => !l.is_grey && (l.fabric_name || "").trim().toLowerCase() === fabKey && (!colKey || (l.color || "").trim().toLowerCase() === colKey))
+        : lots.filter((l) => !l.is_grey));
+  const exactGrey = (wantGrey || !colKey)
+    ? (fabKey
+        ? lots.filter((l) => l.is_grey && (l.fabric_name || "").trim().toLowerCase() === fabKey)
+        : lots.filter((l) => l.is_grey))
+    : [];
+  const exact = wantGrey ? exactGrey : [...exactFinished, ...exactGrey];
 
   const emptyLabel = exact.length
-    ? "-- 请选择同品名色泽现货 --"
+    ? "-- 请选择匹配的现货库存 --"
     : `-- 当前无「${esc(fab || "该品名")}${col ? ` ${esc(col)}` : ""}」在售现货 --`;
   let html = `<option value="">${emptyLabel}</option>`;
-  if (exact.length) {
-    html += `<optgroup label="匹配现货 (${exact.length})">${exact.map(fmtOpt).join("")}</optgroup>`;
+  if (exactGrey.length && wantGrey) {
+    html += `<optgroup label="匹配白坯库存 (${exactGrey.length})">${exactGrey.map(fmtOpt).join("")}</optgroup>`;
+  } else {
+    if (exactFinished.length) {
+      html += `<optgroup label="匹配成品现货 (${exactFinished.length})">${exactFinished.map(fmtOpt).join("")}</optgroup>`;
+    }
+    if (exactGrey.length) {
+      html += `<optgroup label="匹配白坯库存 (${exactGrey.length})">${exactGrey.map(fmtOpt).join("")}</optgroup>`;
+    }
   }
   return { html, exact };
 }
@@ -4091,19 +4190,22 @@ window.addShipRow = function (srcItem = null) {
   const baseItem = srcItem || (order && order.items && order.items[0]) || null;
   const fab = baseItem ? (baseItem.fabric_name || "") : "";
   const col = baseItem ? (baseItem.color || "") : "";
-  const usedLotIds = new Set(
+  const usedKeys = new Set(
     Array.from(tbody.querySelectorAll(".sh-lot"))
-      .map((s) => Number(s.value || 0))
+      .map((s) => s.value)
       .filter(Boolean)
   );
 
-  // Strictly match by fabric_name + color (never auto-pick a wrong color/fabric!)
+  // Strictly match by fabric_name + color (or grey fabric batches for 白坯!)
   const { exact } = buildShipLotOptionsHtml(lots, fab, col, null);
-  const availExact = exact.filter((l) => !usedLotIds.has(l.id));
-  let preLotId = srcItem && srcItem.dye_lot_id && exact.some((l) => l.id === srcItem.dye_lot_id) && !usedLotIds.has(srcItem.dye_lot_id)
-    ? srcItem.dye_lot_id
-    : (availExact.length ? availExact[0].id : null);
-  const { html: lotOpts } = buildShipLotOptionsHtml(lots, fab, col, preLotId);
+  const availExact = exact.filter((l) => !usedKeys.has(l.key));
+  const srcKey = srcItem && srcItem.grey_purchase_id
+    ? `gp:${srcItem.grey_purchase_id}`
+    : (srcItem && srcItem.dye_lot_id ? `lot:${srcItem.dye_lot_id}` : null);
+  let preKey = srcKey && exact.some((l) => l.key === srcKey) && !usedKeys.has(srcKey)
+    ? srcKey
+    : (availExact.length ? availExact[0].key : null);
+  const { html: lotOpts } = buildShipLotOptionsHtml(lots, fab, col, preKey);
   const fabricOpts = getFabricOptions(lots);
 
   // Remaining unallocated order quantity across existing rows
@@ -4142,7 +4244,7 @@ window.addShipRow = function (srcItem = null) {
     <td><button type="button" class="link-btn" onclick="this.closest('tr').remove();recalcShipPreview()">✕</button></td>
   `;
   tbody.appendChild(tr);
-  if (preLotId) onShipLotPick(tr.querySelector(".sh-lot"), true);
+  if (preKey) onShipLotPick(tr.querySelector(".sh-lot"), true);
 };
 
 window.refreshShipRowLots = function (input) {
@@ -4150,18 +4252,18 @@ window.refreshShipRowLots = function (input) {
   const sel = tr.querySelector(".sh-lot");
   const fab = tr.querySelector(".sh-fabric").value.trim();
   const col = tr.querySelector(".sh-color").value.trim();
-  const curVal = sel.value ? Number(sel.value) : null;
+  const curVal = sel.value || null;
   const { html, exact } = buildShipLotOptionsHtml(app._shipLots || [], fab, col, curVal);
   sel.innerHTML = html;
   if (!curVal && exact.length) {
-    sel.value = String(exact[0].id);
+    sel.value = exact[0].key;
     onShipLotPick(sel, true);
   }
 };
 
 window.onShipLotPick = function (sel, autoCap = false) {
   const tr = sel.closest("tr");
-  const lot = (app._shipLots || []).find((l) => String(l.id) === sel.value);
+  const lot = (app._shipLots || []).find((l) => l.key === sel.value);
   const availEl = tr.querySelector(".sh-lot-avail");
   const unit = (app._shipOrder && app._shipOrder.unit) || "米";
   const detEl = tr.querySelector(".sh-details");
@@ -4174,7 +4276,9 @@ window.onShipLotPick = function (sel, autoCap = false) {
     tr.dataset.maxMeters = String(lot.stock_meters || 0);
     const maxInUnit = unit === "码" ? Math.floor((lot.stock_meters / YARD_TO_METER) * 100) / 100 : lot.stock_meters;
     if (availEl) {
-      availEl.innerHTML = `<span class="text-navy"><strong>可发现货 ${fmtNum(lot.stock_meters)}米</strong></span>${unit === "码" ? ` (≈${fmtNum(maxInUnit)}码)` : ""} · ${esc(lot.warehouse_name)} · 缸号 ${esc(lot.lot_no)}`;
+      availEl.innerHTML = lot.is_grey
+        ? `<span class="text-orange"><strong>可发白坯 ${fmtNum(lot.stock_meters)}米</strong></span>${unit === "码" ? ` (≈${fmtNum(maxInUnit)}码)` : ""} · ${esc(lot.warehouse_name)} · 批次 ${esc(lot.lot_no)}`
+        : `<span class="text-navy"><strong>可发现货 ${fmtNum(lot.stock_meters)}米</strong></span>${unit === "码" ? ` (≈${fmtNum(maxInUnit)}码)` : ""} · ${esc(lot.warehouse_name)} · 缸号 ${esc(lot.lot_no)}`;
     }
     let remNeed = maxInUnit;
     const qtyInput = tr.querySelector(".sh-qty");
@@ -4299,8 +4403,9 @@ window.previewDraftShipSlip = function () {
     const price = Number(tr.querySelector(".sh-price").value || 0);
     const amt = Math.round(qty * price * 100) / 100;
     totalAmt += amt;
-    const lotObj = (app._shipLots || []).find((l) => String(l.id) === tr.querySelector(".sh-lot").value);
+    const lotObj = (app._shipLots || []).find((l) => l.key === tr.querySelector(".sh-lot").value);
     items.push({
+      grey_purchase_id: lotObj && lotObj.is_grey ? lotObj.id : null,
       fabric_name: tr.querySelector(".sh-fabric").value.trim(),
       color: tr.querySelector(".sh-color").value.trim(),
       roll_details: tr.querySelector(".sh-details").value.trim(),
@@ -4331,9 +4436,13 @@ window.submitShipSale = async function (e, orderId) {
   f.querySelectorAll("#shipRowsBody tr").forEach((tr) => {
     const qty = Number(tr.querySelector(".sh-qty").value || 0);
     if (qty <= 0) return;
+    const rawKey = tr.querySelector(".sh-lot").value || "";
+    const isGp = rawKey.startsWith("gp:");
+    const isLot = rawKey.startsWith("lot:");
     items.push({
       source_item_id: tr.dataset.sourceId ? Number(tr.dataset.sourceId) : null,
-      dye_lot_id: tr.querySelector(".sh-lot").value || null,
+      dye_lot_id: isLot ? Number(rawKey.slice(4)) : null,
+      grey_purchase_id: isGp ? Number(rawKey.slice(3)) : null,
       fabric_name: tr.querySelector(".sh-fabric").value.trim(),
       color: tr.querySelector(".sh-color").value.trim(),
       roll_details: tr.querySelector(".sh-details").value.trim(),
@@ -4342,9 +4451,9 @@ window.submitShipSale = async function (e, orderId) {
       unit_price: Number(tr.querySelector(".sh-price").value || 0),
     });
   });
-  const hasUnlinked = items.some((x) => !x.dye_lot_id);
+  const hasUnlinked = items.some((x) => !x.dye_lot_id && !x.grey_purchase_id);
   if (hasUnlinked) {
-    if (!(await appleConfirm("当前有发货行未选择匹配的现货缸号（可能是该品名色泽暂无现货），继续出货将不扣库存且成本记为 ¥0。确定要强制手工出货吗？", "未匹配现货缸号", "仍要发货"))) {
+    if (!(await appleConfirm("当前有发货行未选择匹配的现货缸号或白坯批次（可能是暂无现货），继续出货将不扣库存且成本记为 ¥0。确定要强制手工出货吗？", "未匹配现货库存", "仍要发货"))) {
       return;
     }
   }
@@ -4391,7 +4500,7 @@ window.openCustomerOrdersManageModal = async function (customerName) {
                   <tr>
                     <td><code><strong>${esc(o.bill_no)}</strong></code></td>
                     <td style="white-space:nowrap">${esc(o.date)}</td>
-                    <td>${(o.items || []).map((i) => `${esc(i.fabric_name)}${i.color ? ` <span class="tag tag-gray">${esc(i.color)}</span>` : ""}${i.lot_no ? ` <span class="tag tag-navy">${esc(i.lot_no)}</span>` : ""}`).join("<br>")}</td>
+                    <td>${(o.items || []).map((i) => `${esc(i.fabric_name)}${i.color ? ` <span class="tag ${i.grey_purchase_id || i.color === "白坯" ? "tag-warn" : "tag-gray"}">${esc(i.color)}</span>` : ""}${i.lot_no ? ` <span class="tag tag-navy">${esc(i.lot_no)}</span>` : ""}`).join("<br>")}</td>
                     <td class="num" style="white-space:nowrap">${fmtNum(o.total_qty)}${esc(o.unit)}${o.total_rolls > 0 ? `<div class="muted">${fmtNum(o.total_rolls)}支</div>` : ""}</td>
                     <td class="num"><strong>¥${fmtMoney(o.total_amount)}</strong></td>
                     <td><span class="tag ${o.status === "已出库" ? "tag-ok" : "tag-warn"}">${esc(o.status)}</span></td>
@@ -4421,30 +4530,44 @@ window.openCustomerOrdersManageModal = async function (customerName) {
 
 window.openEditSaleModal = async function (orderId) {
   try {
-    const [salesRes, lotsRes] = await Promise.all([api("/api/sales"), api("/api/dye-lots")]);
+    const [salesRes, lotsRes, greyRes] = await Promise.all([
+      api("/api/sales"),
+      api("/api/dye-lots"),
+      api("/api/purchases?category=" + encodeURIComponent("白坯")),
+    ]);
     const order = (salesRes.orders || []).find((o) => o.id === orderId);
     if (!order) return toast("未找到该销售单");
     if (order.status === "已红冲") return toast("已红冲销售单不支持修改");
 
     const allLots = lotsRes.lots || [];
+    const allGreys = greyRes.purchases || [];
     const oldLotMeters = {};
+    const oldGreyMeters = {};
     if (order.status === "已出库") {
       (order.items || []).forEach((it) => {
-        if (it.dye_lot_id) {
+        if (it.grey_purchase_id) {
+          oldGreyMeters[it.grey_purchase_id] = (oldGreyMeters[it.grey_purchase_id] || 0) + Number(it.meters || 0);
+        } else if (it.dye_lot_id) {
           oldLotMeters[it.dye_lot_id] = (oldLotMeters[it.dye_lot_id] || 0) + Number(it.meters || 0);
         }
       });
     }
-    // Include any lot with stock > 0 OR already referenced by this order
+    // Include any lot or grey batch with stock > 0 OR already referenced by this order
     const usableLots = allLots
       .filter((l) => Number(l.stock_meters || 0) > 0.01 || oldLotMeters[l.id] > 0 || (order.items || []).some((it) => it.dye_lot_id === l.id))
       .map((l) => ({
-        ...l,
+        ..._normalizeLotStockItem(l),
         effective_avail_meters: Math.round((Number(l.stock_meters || 0) + Number(oldLotMeters[l.id] || 0)) * 100) / 100,
+      }));
+    const usableGreys = allGreys
+      .filter((g) => Number(g.remaining_meters || 0) > 0.01 || oldGreyMeters[g.id] > 0 || (order.items || []).some((it) => it.grey_purchase_id === g.id))
+      .map((g) => ({
+        ..._normalizeGreyStockItem(g),
+        effective_avail_meters: Math.round((Number(g.remaining_meters || 0) + Number(oldGreyMeters[g.id] || 0)) * 100) / 100,
       }));
 
     app._editSaleOrder = order;
-    app._editSaleLots = usableLots;
+    app._editSaleLots = [...usableLots, ...usableGreys];
     const custNames = getPartnerNames("customer");
     const spNames = (app.meta.salespersons || []).map((s) => s.name);
 
@@ -4518,19 +4641,23 @@ window.addEditSaleRow = function (item = null) {
   if (!tbody) return;
   const lots = app._editSaleLots || [];
   const fabricOpts = getFabricOptions(lots);
-  const preLotId = item && item.dye_lot_id ? Number(item.dye_lot_id) : null;
-  const lotOpts = [
-    `<option value="">-- 不关联缸号（手工录入） --</option>`,
-    ...lots.map((l) => {
-      const sel = preLotId && l.id === preLotId ? "selected" : "";
-      return `<option value="${l.id}" ${sel}>${esc(l.lot_no)} | ${esc(l.fabric_name)}${l.color ? `(${esc(l.color)})` : ""} · ${esc(l.warehouse_name)} · 可调${fmtNum(l.effective_avail_meters)}米</option>`;
-    }),
-  ].join("");
+  const preKey = item && item.grey_purchase_id
+    ? `gp:${item.grey_purchase_id}`
+    : (item && item.dye_lot_id ? `lot:${item.dye_lot_id}` : null);
+  const finLots = lots.filter((l) => !l.is_grey);
+  const greyLots = lots.filter((l) => l.is_grey);
+  const fmtEditOpt = (l) => {
+    const sel = preKey && l.key === preKey ? "selected" : "";
+    return `<option value="${esc(l.key)}" ${sel}>${l.is_grey ? "[白坯] " : ""}${esc(l.lot_no)} | ${esc(l.fabric_name)}${!l.is_grey && l.color ? `(${esc(l.color)})` : ""} · ${esc(l.warehouse_name)} · 可调${fmtNum(l.effective_avail_meters)}米</option>`;
+  };
+  let lotOpts = `<option value="">-- 不关联库存（手工录入） --</option>`;
+  if (finLots.length) lotOpts += `<optgroup label="成品缸号 (${finLots.length})">${finLots.map(fmtEditOpt).join("")}</optgroup>`;
+  if (greyLots.length) lotOpts += `<optgroup label="白坯库存 (${greyLots.length})">${greyLots.map(fmtEditOpt).join("")}</optgroup>`;
 
   const detText = item ? (item.roll_details || "") : "";
   const detNums = parseRollNumbers(detText);
   const detSum = detNums.length ? Math.round(detNums.reduce((a, b) => a + Number(b), 0) * 100) / 100 : 0;
-  const pickedLot = preLotId ? lots.find((l) => l.id === preLotId) : null;
+  const pickedLot = preKey ? lots.find((l) => l.key === preKey) : null;
 
   const tr = document.createElement("tr");
   tr.dataset.unitCost = pickedLot ? String(pickedLot.unit_cost || 0) : String((item && item.unit_cost) || 0);
@@ -4538,10 +4665,10 @@ window.addEditSaleRow = function (item = null) {
   tr.innerHTML = `
     <td>
       <select class="es-lot" style="width:100%" onchange="onEditSaleLotPick(this)">${lotOpts}</select>
-      <div class="es-lot-avail muted" style="font-size:11px;margin-top:2px">${pickedLot ? `可调上限 ${fmtNum(pickedLot.effective_avail_meters)}米 · ${esc(pickedLot.warehouse_name)}` : "不扣缸货库存"}</div>
+      <div class="es-lot-avail muted" style="font-size:11px;margin-top:2px">${pickedLot ? `${pickedLot.is_grey ? "白坯" : "缸货"}可调上限 ${fmtNum(pickedLot.effective_avail_meters)}米 · ${esc(pickedLot.warehouse_name)}` : "不扣库存"}</div>
     </td>
     <td>${renderComboInput({ className: "es-fabric", value: item ? (item.fabric_name || "") : "", placeholder: "品名", required: true, options: fabricOpts, width: "136px", oninput: "recalcEditSalePreview()", onchange: "recalcEditSalePreview()" })}</td>
-    <td><input class="es-color" value="${esc(item ? (item.color || "") : "")}" style="width:68px" placeholder="颜色" /></td>
+    <td><input class="es-color" value="${esc(item ? (item.color || "") : "")}" style="width:68px" placeholder="颜色/白坯" /></td>
     <td>
       <textarea class="roll-details-area es-details" rows="2" placeholder="如：131 133 128 122..." oninput="onEditSaleDetailsInput(this)">${esc(detText)}</textarea>
       <div class="es-details-hint muted" style="font-size:11px;margin-top:2px">${detNums.length ? `<span class="text-navy">已录 <strong>${detNums.length} 支</strong> · 合计 <strong>${fmtNum(detSum)}</strong></span>` : "每支码数(空格/顿号隔开)"}</div>
@@ -4562,7 +4689,7 @@ window.addEditSaleRow = function (item = null) {
 
 window.onEditSaleLotPick = function (sel) {
   const tr = sel.closest("tr");
-  const lot = (app._editSaleLots || []).find((l) => String(l.id) === sel.value);
+  const lot = (app._editSaleLots || []).find((l) => l.key === sel.value);
   const availEl = tr.querySelector(".es-lot-avail");
   const detEl = tr.querySelector(".es-details");
   const hintEl = tr.querySelector(".es-details-hint");
@@ -4570,14 +4697,14 @@ window.onEditSaleLotPick = function (sel) {
   const qtyEl = tr.querySelector(".es-qty");
   if (lot) {
     if (!tr.querySelector(".es-fabric").value.trim()) tr.querySelector(".es-fabric").value = lot.fabric_name;
-    if (!tr.querySelector(".es-color").value.trim()) tr.querySelector(".es-color").value = lot.color || "";
+    if (!tr.querySelector(".es-color").value.trim() || lot.is_grey) tr.querySelector(".es-color").value = lot.color || "";
     tr.dataset.unitCost = String(lot.unit_cost || 0);
     tr.dataset.maxMeters = String(lot.effective_avail_meters || 0);
-    if (availEl) availEl.textContent = `可调上限 ${fmtNum(lot.effective_avail_meters)}米 · ${lot.warehouse_name}`;
+    if (availEl) availEl.textContent = `${lot.is_grey ? "白坯" : "缸货"}可调上限 ${fmtNum(lot.effective_avail_meters)}米 · ${lot.warehouse_name}`;
     const lotDet = (lot.roll_details || "").trim();
     if (detEl && (!detEl.value.trim() || detEl.dataset.autoFromLot) && lotDet) {
       detEl.value = lotDet;
-      detEl.dataset.autoFromLot = String(lot.id);
+      detEl.dataset.autoFromLot = lot.key;
       const nums = parseRollNumbers(lotDet);
       if (nums.length) {
         const sum = Math.round(nums.reduce((a, b) => a + Number(b), 0) * 100) / 100;
@@ -4589,7 +4716,7 @@ window.onEditSaleLotPick = function (sel) {
   } else {
     tr.dataset.unitCost = "0";
     tr.dataset.maxMeters = "";
-    if (availEl) availEl.textContent = "不扣缸货库存";
+    if (availEl) availEl.textContent = "不扣库存";
   }
   recalcEditSalePreview();
 };
@@ -4662,9 +4789,10 @@ window.previewDraftEditSale = function () {
     const price = Number(tr.querySelector(".es-price").value || 0);
     const amt = Math.round(qty * price * 100) / 100;
     totalAmt += amt;
-    const lotObj = (app._editSaleLots || []).find((l) => String(l.id) === tr.querySelector(".es-lot").value);
+    const lotObj = (app._editSaleLots || []).find((l) => l.key === tr.querySelector(".es-lot").value);
     const det = tr.querySelector(".es-details").value.trim();
     items.push({
+      grey_purchase_id: lotObj && lotObj.is_grey ? lotObj.id : null,
       fabric_name: tr.querySelector(".es-fabric").value.trim(),
       color: tr.querySelector(".es-color").value.trim(),
       roll_details: det,
@@ -4697,11 +4825,12 @@ window.submitEditSale = async function (e, orderId) {
   f.querySelectorAll("#editSaleRowsBody tr").forEach((tr) => {
     const qty = Number(tr.querySelector(".es-qty").value || 0);
     if (qty <= 0) return;
-    const lotVal = tr.querySelector(".es-lot").value;
-    const lotObj = (app._editSaleLots || []).find((l) => String(l.id) === lotVal);
+    const lotVal = tr.querySelector(".es-lot").value || "";
+    const lotObj = (app._editSaleLots || []).find((l) => l.key === lotVal);
     const det = tr.querySelector(".es-details").value.trim();
     items.push({
-      dye_lot_id: lotVal ? Number(lotVal) : null,
+      dye_lot_id: lotVal.startsWith("lot:") ? Number(lotVal.slice(4)) : null,
+      grey_purchase_id: lotVal.startsWith("gp:") ? Number(lotVal.slice(3)) : null,
       lot_no: lotObj ? lotObj.lot_no : "",
       fabric_name: tr.querySelector(".es-fabric").value.trim(),
       color: tr.querySelector(".es-color").value.trim(),

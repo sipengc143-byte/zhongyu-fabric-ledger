@@ -303,15 +303,19 @@ def enrich_pending_shortage(conn, orders):
             fab = (it.get("fabric_name") or "").strip().lower()
             col = (it.get("color") or "").strip().lower()
             need_m = float(it.get("meters") or 0)
-            matched_m = round(
-                sum(
-                    float(l["stock_meters"] or 0)
-                    for l in ready_lots
-                    if (l["fabric_name"] or "").strip().lower() == fab
-                    and (not col or (l["color"] or "").strip().lower() == col)
-                ),
-                2,
-            )
+            is_grey_item = col in ("白坯", "白胚") or bool(it.get("grey_purchase_id"))
+            if is_grey_item:
+                matched_m = round(grey_map.get(fab, 0.0), 2)
+            else:
+                matched_m = round(
+                    sum(
+                        float(l["stock_meters"] or 0)
+                        for l in ready_lots
+                        if (l["fabric_name"] or "").strip().lower() == fab
+                        and (not col or (l["color"] or "").strip().lower() == col)
+                    ),
+                    2,
+                )
             usable_m = round(min(need_m, matched_m), 2)
             short_m = round(max(0.0, need_m - matched_m), 2)
             it["avail_ready_m"] = matched_m
@@ -3086,13 +3090,27 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     meters = to_meters(qty, unit)
                     amt = round(qty * price, 2)
                     lot_id = int(it["dye_lot_id"]) if it.get("dye_lot_id") else None
+                    gp_id = int(it["grey_purchase_id"]) if it.get("grey_purchase_id") else None
                     lot_no = (it.get("lot_no") or "").strip()
                     fabric = (it.get("fabric_name") or "").strip()
                     color = (it.get("color") or "").strip()
                     wh_id = None
                     uc = float(it.get("unit_cost") or 0)
 
-                    if lot_id:
+                    if gp_id:
+                        lot_id = None
+                        gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (gp_id,)).fetchone()
+                        if not gp or gp["category"] != "白坯":
+                            return self._send_json({"error": f"白坯批次 ID {gp_id} 不存在"}, 400)
+                        rem_m = round(float(gp["meters"] or 0) - float(gp["used_meters"] or 0), 2)
+                        if not is_pending and meters > rem_m + 0.01:
+                            return self._send_json({"error": f"白坯批次 {gp['bill_no']} 库存不足（仅剩 {rem_m} 米，本次需发 {meters} 米）"}, 400)
+                        lot_no = gp["bill_no"]
+                        fabric = fabric or gp["fabric_name"]
+                        color = color or "白坯"
+                        wh_id = gp["warehouse_id"]
+                        uc = round(float(gp["amount"] or 0) / float(gp["meters"] or 1), 4) if float(gp["meters"] or 0) > 0 else float(gp["unit_price"] or 0)
+                    elif lot_id:
                         lot = conn.execute("SELECT * FROM dye_lots WHERE id = ?", (lot_id,)).fetchone()
                         if not lot:
                             return self._send_json({"error": f"缸号 ID {lot_id} 不存在"}, 400)
@@ -3113,6 +3131,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     prepared.append(
                         {
                             "dye_lot_id": lot_id,
+                            "grey_purchase_id": gp_id,
                             "lot_no": lot_no,
                             "warehouse_id": wh_id,
                             "fabric_name": fabric,
@@ -3156,23 +3175,29 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     ic = conn.execute(
                         """
                         INSERT INTO sales_items (
-                            order_id, dye_lot_id, lot_no, warehouse_id, fabric_name, process_desc,
+                            order_id, dye_lot_id, grey_purchase_id, lot_no, warehouse_id, fabric_name, process_desc,
                             color, roll_details, rolls, quantity, unit, meters, unit_price, amount, unit_cost, cost_amount
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            order_id, p["dye_lot_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
+                            order_id, p["dye_lot_id"], p["grey_purchase_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
                             p["process_desc"], p["color"], p["roll_details"], p["rolls"], p["quantity"],
                             p["unit"], p["meters"], p["unit_price"], p["amount"], p["unit_cost"], p["cost_amount"],
                         ),
                     )
                     item_ids.append(ic.lastrowid)
-                    if p["dye_lot_id"] and not is_pending:
-                        conn.execute(
-                            "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
-                            (p["meters"], p["dye_lot_id"]),
-                        )
-                        recalc_dye_lot(conn, p["dye_lot_id"])
+                    if not is_pending:
+                        if p["grey_purchase_id"]:
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                                (p["meters"], p["grey_purchase_id"]),
+                            )
+                        elif p["dye_lot_id"]:
+                            conn.execute(
+                                "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
+                                (p["meters"], p["dye_lot_id"]),
+                            )
+                            recalc_dye_lot(conn, p["dye_lot_id"])
 
                 conn.commit()
                 return self._send_json({"id": order_id, "bill_no": bill_no, "item_ids": item_ids}, 201)
@@ -3198,7 +3223,16 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 # Legacy quick-ship fallback when no items payload is supplied
                 if not req_items:
                     for it in orig_items:
-                        if it["dye_lot_id"]:
+                        if it.get("grey_purchase_id"):
+                            gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (it["grey_purchase_id"],)).fetchone()
+                            rem_m = round(float(gp["meters"] or 0) - float(gp["used_meters"] or 0), 2) if gp else 0.0
+                            if gp and it["meters"] > rem_m + 0.01:
+                                return self._send_json({"error": f"白坯批次 {gp['bill_no']} 库存不足（仅剩 {rem_m} 米）"}, 400)
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                                (it["meters"], it["grey_purchase_id"]),
+                            )
+                        elif it["dye_lot_id"]:
                             lot = conn.execute("SELECT * FROM dye_lots WHERE id = ?", (it["dye_lot_id"],)).fetchone()
                             if lot and it["meters"] > float(lot["stock_meters"] or 0) + 0.01:
                                 return self._send_json({"error": f"缸号 {lot['lot_no']} 库存不足（仅剩 {lot['stock_meters']} 米）"}, 400)
@@ -3229,13 +3263,32 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     meters = to_meters(qty, unit)
                     amt = round(qty * price, 2)
                     lot_id = int(it["dye_lot_id"]) if it.get("dye_lot_id") else None
+                    gp_id = int(it["grey_purchase_id"]) if it.get("grey_purchase_id") else None
                     lot_no = (it.get("lot_no") or "").strip()
                     fabric = (it.get("fabric_name") or "").strip()
                     color = (it.get("color") or "").strip()
                     wh_id = None
                     uc = float(it.get("unit_cost") or 0)
 
-                    if lot_id:
+                    if gp_id:
+                        lot_id = None
+                        gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (gp_id,)).fetchone()
+                        if not gp or gp["category"] != "白坯":
+                            return self._send_json({"error": f"白坯批次 ID {gp_id} 不存在"}, 400)
+                        src_item = next((oi for oi in orig_items if oi["id"] == (int(it["source_item_id"]) if it.get("source_item_id") else -1)), None)
+                        req_fab = (src_item["fabric_name"] if src_item else fabric).strip()
+                        gp_fab = (gp["fabric_name"] or "").strip()
+                        if req_fab and gp_fab.lower() != req_fab.lower():
+                            return self._send_json({"error": f"白坯批次 {gp['bill_no']} 的品名（{gp_fab}）与订单品名（{req_fab}）不一致，禁止发货"}, 400)
+                        rem_m = round(float(gp["meters"] or 0) - float(gp["used_meters"] or 0), 2)
+                        if meters > rem_m + 0.01:
+                            return self._send_json({"error": f"白坯批次 {gp['bill_no']} 库存不足（仅剩 {rem_m} 米，本次需发 {meters} 米）"}, 400)
+                        lot_no = gp["bill_no"]
+                        fabric = fabric or gp["fabric_name"]
+                        color = color or "白坯"
+                        wh_id = gp["warehouse_id"]
+                        uc = round(float(gp["amount"] or 0) / float(gp["meters"] or 1), 4) if float(gp["meters"] or 0) > 0 else float(gp["unit_price"] or 0)
+                    elif lot_id:
                         lot = conn.execute("SELECT * FROM dye_lots WHERE id = ?", (lot_id,)).fetchone()
                         if not lot:
                             return self._send_json({"error": f"缸号 ID {lot_id} 不存在"}, 400)
@@ -3268,6 +3321,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     prepared.append(
                         {
                             "dye_lot_id": lot_id,
+                            "grey_purchase_id": gp_id,
                             "lot_no": lot_no,
                             "warehouse_id": wh_id,
                             "fabric_name": fabric,
@@ -3337,17 +3391,22 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                         conn.execute(
                             """
                             INSERT INTO sales_items (
-                                order_id, dye_lot_id, lot_no, warehouse_id, fabric_name, process_desc,
+                                order_id, dye_lot_id, grey_purchase_id, lot_no, warehouse_id, fabric_name, process_desc,
                                 color, roll_details, rolls, quantity, unit, meters, unit_price, amount, unit_cost, cost_amount
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
                             (
-                                shipped_id, p["dye_lot_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
+                                shipped_id, p["dye_lot_id"], p["grey_purchase_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
                                 p["process_desc"], p["color"], p["roll_details"], p["rolls"], p["quantity"],
                                 p["unit"], p["meters"], p["unit_price"], p["amount"], p["unit_cost"], p["cost_amount"],
                             ),
                         )
-                        if p["dye_lot_id"]:
+                        if p["grey_purchase_id"]:
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                                (p["meters"], p["grey_purchase_id"]),
+                            )
+                        elif p["dye_lot_id"]:
                             conn.execute(
                                 "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
                                 (p["meters"], p["dye_lot_id"]),
@@ -3397,17 +3456,22 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     conn.execute(
                         """
                         INSERT INTO sales_items (
-                            order_id, dye_lot_id, lot_no, warehouse_id, fabric_name, process_desc,
+                            order_id, dye_lot_id, grey_purchase_id, lot_no, warehouse_id, fabric_name, process_desc,
                             color, roll_details, rolls, quantity, unit, meters, unit_price, amount, unit_cost, cost_amount
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            oid, p["dye_lot_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
+                            oid, p["dye_lot_id"], p["grey_purchase_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
                             p["process_desc"], p["color"], p["roll_details"], p["rolls"], p["quantity"],
                             p["unit"], p["meters"], p["unit_price"], p["amount"], p["unit_cost"], p["cost_amount"],
                         ),
                     )
-                    if p["dye_lot_id"]:
+                    if p["grey_purchase_id"]:
+                        conn.execute(
+                            "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                            (p["meters"], p["grey_purchase_id"]),
+                        )
+                    elif p["dye_lot_id"]:
                         conn.execute(
                             "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
                             (p["meters"], p["dye_lot_id"]),
@@ -3445,7 +3509,12 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 if o["status"] == "已出库":
                     o_items = conn.execute("SELECT * FROM sales_items WHERE order_id = ?", (oid,)).fetchall()
                     for it in o_items:
-                        if it["dye_lot_id"]:
+                        if it["grey_purchase_id"]:
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = MAX(0, ROUND(used_meters - ?, 2)) WHERE id = ?",
+                                (it["meters"], it["grey_purchase_id"]),
+                            )
+                        elif it["dye_lot_id"]:
                             conn.execute(
                                 "UPDATE dye_lots SET sold_meters = MAX(0, ROUND(sold_meters - ?, 2)) WHERE id = ?",
                                 (it["meters"], it["dye_lot_id"]),
@@ -3907,11 +3976,16 @@ class LedgerHandler(SimpleHTTPRequestHandler):
 
                 ensure_partner(conn, customer, "customer", "公司", sp_name)
 
-                # If already shipped, roll back old lot deductions inside this transaction first
+                # If already shipped, roll back old lot / grey deductions inside this transaction first
                 if is_shipped:
                     old_items = conn.execute("SELECT * FROM sales_items WHERE order_id = ?", (oid,)).fetchall()
                     for old_it in old_items:
-                        if old_it["dye_lot_id"]:
+                        if old_it["grey_purchase_id"]:
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = MAX(0, ROUND(used_meters - ?, 2)) WHERE id = ?",
+                                (old_it["meters"], old_it["grey_purchase_id"]),
+                            )
+                        elif old_it["dye_lot_id"]:
                             conn.execute(
                                 "UPDATE dye_lots SET sold_meters = MAX(0, ROUND(sold_meters - ?, 2)) WHERE id = ?",
                                 (old_it["meters"], old_it["dye_lot_id"]),
@@ -3934,13 +4008,29 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     meters = to_meters(qty, unit)
                     amt = round(qty * price, 2)
                     lot_id = int(it["dye_lot_id"]) if it.get("dye_lot_id") else None
+                    gp_id = int(it["grey_purchase_id"]) if it.get("grey_purchase_id") else None
                     lot_no = (it.get("lot_no") or "").strip()
                     fabric = (it.get("fabric_name") or "").strip()
                     color = (it.get("color") or "").strip()
                     wh_id = None
                     uc = float(it.get("unit_cost") or 0)
 
-                    if lot_id:
+                    if gp_id:
+                        lot_id = None
+                        gp = conn.execute("SELECT * FROM grey_purchases WHERE id = ?", (gp_id,)).fetchone()
+                        if not gp or gp["category"] != "白坯":
+                            conn.rollback()
+                            return self._send_json({"error": f"白坯批次 ID {gp_id} 不存在"}, 400)
+                        rem_m = round(float(gp["meters"] or 0) - float(gp["used_meters"] or 0), 2)
+                        if is_shipped and meters > rem_m + 0.01:
+                            conn.rollback()
+                            return self._send_json({"error": f"白坯批次 {gp['bill_no']} 可用库存不足（仅剩 {rem_m} 米，修改后需 {meters} 米）"}, 400)
+                        lot_no = gp["bill_no"]
+                        fabric = fabric or gp["fabric_name"]
+                        color = color or "白坯"
+                        wh_id = gp["warehouse_id"]
+                        uc = round(float(gp["amount"] or 0) / float(gp["meters"] or 1), 4) if float(gp["meters"] or 0) > 0 else float(gp["unit_price"] or 0)
+                    elif lot_id:
                         lot = conn.execute("SELECT * FROM dye_lots WHERE id = ?", (lot_id,)).fetchone()
                         if not lot:
                             conn.rollback()
@@ -3963,6 +4053,7 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     prepared.append(
                         {
                             "dye_lot_id": lot_id,
+                            "grey_purchase_id": gp_id,
                             "lot_no": lot_no,
                             "warehouse_id": wh_id,
                             "fabric_name": fabric,
@@ -3992,22 +4083,28 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     conn.execute(
                         """
                         INSERT INTO sales_items (
-                            order_id, dye_lot_id, lot_no, warehouse_id, fabric_name, process_desc,
+                            order_id, dye_lot_id, grey_purchase_id, lot_no, warehouse_id, fabric_name, process_desc,
                             color, roll_details, rolls, quantity, unit, meters, unit_price, amount, unit_cost, cost_amount
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
-                            oid, p["dye_lot_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
+                            oid, p["dye_lot_id"], p["grey_purchase_id"], p["lot_no"], p["warehouse_id"], p["fabric_name"],
                             p["process_desc"], p["color"], p["roll_details"], p["rolls"], p["quantity"],
                             p["unit"], p["meters"], p["unit_price"], p["amount"], p["unit_cost"], p["cost_amount"],
                         ),
                     )
-                    if is_shipped and p["dye_lot_id"]:
-                        conn.execute(
-                            "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
-                            (p["meters"], p["dye_lot_id"]),
-                        )
-                        recalc_dye_lot(conn, p["dye_lot_id"])
+                    if is_shipped:
+                        if p["grey_purchase_id"]:
+                            conn.execute(
+                                "UPDATE grey_purchases SET used_meters = ROUND(used_meters + ?, 2) WHERE id = ?",
+                                (p["meters"], p["grey_purchase_id"]),
+                            )
+                        elif p["dye_lot_id"]:
+                            conn.execute(
+                                "UPDATE dye_lots SET sold_meters = ROUND(sold_meters + ?, 2) WHERE id = ?",
+                                (p["meters"], p["dye_lot_id"]),
+                            )
+                            recalc_dye_lot(conn, p["dye_lot_id"])
 
                 conn.execute(
                     """
@@ -4052,7 +4149,12 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                     if o["status"] == "已出库":
                         o_items = conn.execute("SELECT * FROM sales_items WHERE order_id = ?", (row_id,)).fetchall()
                         for it in o_items:
-                            if it["dye_lot_id"]:
+                            if it["grey_purchase_id"]:
+                                conn.execute(
+                                    "UPDATE grey_purchases SET used_meters = MAX(0, ROUND(used_meters - ?, 2)) WHERE id = ?",
+                                    (it["meters"], it["grey_purchase_id"]),
+                                )
+                            elif it["dye_lot_id"]:
                                 conn.execute(
                                     "UPDATE dye_lots SET sold_meters = MAX(0, ROUND(sold_meters - ?, 2)) WHERE id = ?",
                                     (it["meters"], it["dye_lot_id"]),
