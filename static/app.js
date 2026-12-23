@@ -5883,18 +5883,18 @@ window.openFactoryLedgerPrintModal = async function (kind = "dye", factory = "",
         <table class="slip-table ledger-print-table">
           <thead>
             <tr>
-              <th style="width:34px">序号</th>
-              <th style="width:82px">后整厂</th>
-              <th style="width:84px">缸号 / 道次</th>
-              <th style="width:108px">品名 / 色泽 / 工艺</th>
-              <th style="width:76px">发料入后整日期</th>
-              <th style="width:68px">发料投入(米)</th>
-              <th style="width:74px">完工日期</th>
-              <th style="width:76px">实际产出</th>
-              <th style="width:68px">本道损耗</th>
-              <th style="width:68px">已提走/转走(米)</th>
-              <th style="width:78px">余后整厂库存(米)</th>
-              <th>当前状态 / 细码</th>
+              <th style="width:3.5%">序号</th>
+              <th style="width:7.5%">后整厂</th>
+              <th style="width:8.5%">缸号/道次</th>
+              <th style="width:11.5%">品名/色泽/工艺</th>
+              <th style="width:8%">发料日期</th>
+              <th style="width:7.5%">发料投入(米)</th>
+              <th style="width:7.5%">完工日期</th>
+              <th style="width:8.5%">实际产出</th>
+              <th style="width:7.5%">本道损耗</th>
+              <th style="width:7.5%">已提走/转走(米)</th>
+              <th style="width:9.5%">余后整厂库存(米)</th>
+              <th style="width:13.5%">当前状态/细码</th>
             </tr>
           </thead>
           <tbody>
@@ -5933,17 +5933,17 @@ window.openFactoryLedgerPrintModal = async function (kind = "dye", factory = "",
         <table class="slip-table ledger-print-table">
           <thead>
             <tr>
-              <th style="width:34px">序号</th>
-              <th style="width:82px">染厂</th>
-              <th style="width:128px">品名 / 缸号 / 色泽</th>
-              <th style="width:82px">白坯入染厂库日期</th>
-              <th style="width:82px">白坯入染厂库数量(米)</th>
-              <th style="width:80px">白坯投坯日期</th>
-              <th style="width:74px">投坯数量(米)</th>
-              <th style="width:82px">染厂产出 / 损耗</th>
-              <th style="width:76px">已出仓/转走(米)</th>
-              <th style="width:92px">余染厂库存的白坯/布数量(米)</th>
-              <th>当前状态</th>
+              <th style="width:4%">序号</th>
+              <th style="width:8%">染厂</th>
+              <th style="width:14%">品名/缸号/色泽</th>
+              <th style="width:9%">白坯入染厂库日期</th>
+              <th style="width:9%">白坯入染厂库数量(米)</th>
+              <th style="width:9%">白坯投坯日期</th>
+              <th style="width:8%">投坯数量(米)</th>
+              <th style="width:9%">染厂产出/损耗</th>
+              <th style="width:8%">已出仓/转走(米)</th>
+              <th style="width:11%">余染厂库存的白坯/布数量(米)</th>
+              <th style="width:11%">当前状态</th>
             </tr>
           </thead>
           <tbody>
