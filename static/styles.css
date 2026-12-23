@@ -1764,3 +1764,307 @@ input:disabled { background: #f5f5f7; color: var(--muted); }
     border-bottom: none;
   }
 }
+
+/* ==================== GLOBAL LOT SEARCH & PROCESS TIMELINE ==================== */
+.lot-search-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  background: rgba(255, 255, 255, 0.9);
+  border: 0.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 2px 4px 2px 9px;
+  gap: 6px;
+  transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease), width 160ms var(--ease);
+}
+.lot-search-wrap:focus-within {
+  border-color: var(--navy);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.14);
+  background: #fff;
+}
+.lot-search-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.lot-search-input {
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  padding: 4px 2px !important;
+  width: 165px;
+  font-size: 13px;
+  color: var(--text);
+  transition: width 160ms var(--ease);
+}
+.lot-search-wrap:focus-within .lot-search-input {
+  width: 215px;
+}
+.lot-search-btn {
+  border: none;
+  background: var(--ice);
+  color: var(--navy);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-family: inherit;
+  transition: background 120ms var(--ease), color 120ms var(--ease);
+}
+.lot-search-btn:hover {
+  background: var(--navy);
+  color: #fff;
+}
+.lot-search-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 380px;
+  max-height: 360px;
+  overflow-y: auto;
+  background: rgba(255, 255, 255, 0.98);
+  backdrop-filter: blur(20px);
+  border: 0.5px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.12);
+  padding: 6px;
+  z-index: 60;
+}
+.lot-search-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-family: inherit;
+  transition: background 110ms var(--ease);
+}
+.lot-search-item:hover {
+  background: var(--ice);
+}
+.lot-search-empty {
+  padding: 14px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.lot-link {
+  cursor: pointer;
+  transition: color 120ms var(--ease), background 120ms var(--ease);
+}
+.lot-link:hover {
+  color: var(--navy) !important;
+  text-decoration: underline;
+}
+
+.trace-search-bar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.trace-search-bar input {
+  flex: 1;
+}
+.trace-match-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.trace-pill {
+  border: 0.5px solid var(--border-strong);
+  background: #fff;
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+  transition: all 120ms var(--ease);
+}
+.trace-pill:hover {
+  border-color: var(--navy);
+  background: var(--ice);
+}
+.trace-pill.active {
+  background: var(--navy);
+  color: #fff;
+  border-color: var(--navy);
+}
+.trace-pill.active .muted {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.trace-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.trace-summary-card {
+  background: #f8f9fb;
+  border: 0.5px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.trace-summary-label {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.trace-summary-val {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.trace-summary-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.trace-timeline {
+  position: relative;
+  padding-left: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.trace-timeline::before {
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  background: var(--border-strong);
+  border-radius: 2px;
+}
+.trace-item {
+  position: relative;
+}
+.trace-dot {
+  position: absolute;
+  left: -22px;
+  top: 14px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--navy);
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1.5px var(--border-strong);
+}
+.trace-dot.stage-purchase { background: #5856d6; }
+.trace-dot.stage-throw { background: #0071e3; }
+.trace-dot.stage-dye_done { background: #248a3d; }
+.trace-dot.stage-finish { background: #d97706; }
+.trace-dot.stage-claim { background: #d70015; }
+.trace-dot.stage-transfer { background: #6e6e73; }
+.trace-dot.stage-sale { background: #008299; }
+.trace-dot.stage-current { background: #1d1d1f; }
+
+.trace-card {
+  background: #fff;
+  border: 0.5px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 14px;
+  transition: border-color 120ms var(--ease);
+}
+.trace-card.stage-current {
+  background: #f5f9ff;
+  border-color: var(--ice-border);
+}
+.trace-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.trace-card-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.trace-card-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.trace-card-date {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.trace-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.trace-chip {
+  background: #f5f5f7;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--text);
+}
+.trace-chip span {
+  color: var(--muted);
+  margin-right: 4px;
+}
+.trace-chip.alert {
+  background: var(--rose-soft);
+  color: var(--rose);
+  font-weight: 600;
+}
+.trace-chip.alert span {
+  color: var(--rose);
+}
+.trace-rolls-box {
+  margin-top: 8px;
+  padding: 6px 10px;
+  background: #f8f9fb;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-all;
+}
+.trace-notes {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.trace-actions {
+  margin-top: 8px;
+  display: flex;
+  gap: 6px;
+}
+
+@media (max-width: 900px) {
+  .trace-summary-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .lot-search-input {
+    width: 120px;
+  }
+  .lot-search-dropdown {
+    width: 300px;
+  }
+}

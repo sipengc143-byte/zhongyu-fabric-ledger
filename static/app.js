@@ -1895,7 +1895,7 @@ async function renderProcessOverview(el) {
                   <div class="lot-flow-meta">
                     <div>
                       <span class="tree-branch">└</span>
-                      <code><strong>${esc(l.lot_no)}</strong></code>
+                      <code class="lot-link" title="点击查缸号全流程" onclick="openLotTraceModal(${l.id}, true)"><strong>${esc(l.lot_no)}</strong></code>
                       ${l.color ? `<span class="tag tag-gray">${esc(l.color)}</span>` : ""}
                       <span class="tag ${l.status === "在售" ? "tag-ok" : l.status === "已清空" ? "tag-gray" : "tag-warn"}">${esc(l.status)}</span>
                     </div>
@@ -1922,7 +1922,7 @@ async function renderProcessOverview(el) {
             ${standalone.map((l) => `
               <div class="lot-flow-row child-lot-row">
                 <div class="lot-flow-meta">
-                  <div><code><strong>${esc(l.lot_no)}</strong></code> <strong>${esc(l.fabric_name)}</strong> ${l.color ? `<span class="tag tag-gray">${esc(l.color)}</span>` : ""}</div>
+                  <div><code class="lot-link" title="点击查缸号全流程" onclick="openLotTraceModal(${l.id}, true)"><strong>${esc(l.lot_no)}</strong></code> <strong>${esc(l.fabric_name)}</strong> ${l.color ? `<span class="tag tag-gray">${esc(l.color)}</span>` : ""}</div>
                   <div class="muted" style="margin-top:2px">状态：${esc(l.status)} · 成本 ¥${l.unit_cost.toFixed(2)}/米</div>
                 </div>
                 <div class="lot-flow-chain">${renderLotFlowChain(l)}</div>
@@ -2178,7 +2178,7 @@ async function renderDyeLots(el) {
         <div class="dye-group-card">
           <div class="dye-card-head">
             <div class="dye-head-left">
-              <span class="dye-head-lot">${esc(hasBranches ? rootNo : l.lot_no)}</span>
+              <span class="dye-head-lot lot-link" title="点击查缸号全流程" onclick="openLotTraceModal(${l.id}, true)">${esc(hasBranches ? rootNo : l.lot_no)}</span>
               <span class="dye-head-fabric">${esc(l.fabric_name)}</span>
               ${l.color ? `<span class="tag tag-gray">${esc(l.color)}</span>` : ""}
               <span class="dye-head-meta">染厂：<strong>${esc(l.dye_house_name || "-")}</strong> · 白坯：${esc(l.supplier_name || "-")} · ${esc(l.throw_date)}</span>
@@ -2753,7 +2753,7 @@ async function renderFinishLots(el) {
               return `
               <tr>
                 <td style="white-space:nowrap">
-                  <code><strong>${esc(s.lot_no)}</strong></code>
+                  <code class="lot-link" title="点击查缸号全流程" onclick="openLotTraceModal(${s.dye_lot_id}, true)"><strong>${esc(s.lot_no)}</strong></code>
                   <span class="tag tag-navy" style="margin-left:4px">第${s.step_no}道</span>
                   <div class="muted">${esc(s.complete_date || s.send_date)}</div>
                 </td>
@@ -2923,7 +2923,7 @@ async function renderInvOverview(el) {
               <tr>
                 <td><strong>${esc(i.warehouse_name)}</strong></td>
                 <td><span class="tag ${i.warehouse_type === "后整仓" ? "tag-warn" : i.warehouse_type === "染厂仓" ? "tag-navy" : "tag-ok"}">${esc(i.warehouse_type)}</span></td>
-                <td><code>${esc(i.ref_no)}</code></td>
+                <td>${i.item_type === "缸货" ? `<code class="lot-link" title="点击查缸号全流程" onclick="openLotTraceModal('${esc(i.ref_no)}')">${esc(i.ref_no)}</code>` : `<code>${esc(i.ref_no)}</code>`}</td>
                 <td><strong>${esc(i.fabric_name)}</strong></td>
                 <td>${esc(i.color || "-")}</td>
                 <td><span class="tag ${i.stage_label.includes("中") ? "tag-warn" : "tag-gray"}">${esc(i.stage_label)}</span></td>
@@ -2984,7 +2984,7 @@ async function renderInvWarehouses(el) {
               ${selItems.length ? selItems.map((i) => `
                 <tr>
                   <td><span class="tag tag-gray">${esc(i.item_type)}</span></td>
-                  <td><code>${esc(i.ref_no)}</code></td>
+                  <td>${i.item_type === "缸货" ? `<code class="lot-link" title="点击查缸号全流程" onclick="openLotTraceModal('${esc(i.ref_no)}')">${esc(i.ref_no)}</code>` : `<code>${esc(i.ref_no)}</code>`}</td>
                   <td><strong>${esc(i.fabric_name)}</strong></td>
                   <td>${esc(i.color || "-")}</td>
                   <td>${esc(i.stage_label)}</td>
@@ -5082,11 +5082,234 @@ document.getElementById("btnTopMore").addEventListener("click", (e) => openActio
 document.addEventListener("click", (e) => {
   if (!e.target.closest(".popover-wrap")) closePopovers();
   if (!e.target.closest(".combo-wrap") && !e.target.closest("#comboMenu")) closeComboMenu();
+  if (!e.target.closest("#lotSearchWrap")) closeLotSearchDropdown();
 });
 window.addEventListener("scroll", (e) => {
   if (document.querySelector(".popover-menu:not(.hidden)")) closePopovers();
   if (_activeComboInput && !e.target.closest?.("#comboMenu")) closeComboMenu();
 }, true);
+
+// ==================== GLOBAL LOT NUMBER SEARCH & TRACE ====================
+let _lotSearchTimer = null;
+
+function closeLotSearchDropdown() {
+  const dd = document.getElementById("lotSearchDropdown");
+  if (dd) dd.classList.add("hidden");
+}
+
+async function fetchLotSearchDropdown(kw) {
+  const dd = document.getElementById("lotSearchDropdown");
+  if (!dd) return;
+  try {
+    const res = await api("/api/dye-lots/trace?q=" + encodeURIComponent(kw || ""));
+    const list = res.matches || [];
+    if (!list.length) {
+      dd.innerHTML = `<div class="lot-search-empty">${kw ? `未找到包含「${esc(kw)}」的缸号` : "暂无缸号记录"}</div>`;
+    } else {
+      dd.innerHTML = `
+        <div class="muted" style="font-size:11px;padding:4px 10px 6px">${kw ? `匹配到 ${list.length} 个缸号（点击查看全流程）` : "最近缸号（输入缸号关键词快速检索）"}</div>
+        ${list.slice(0, 10).map((m) => `
+          <button type="button" class="lot-search-item" onclick="closeLotSearchDropdown();openLotTraceModal(${m.id}, true)">
+            <div style="min-width:0">
+              <div><code><strong>${esc(m.lot_no)}</strong></code> <strong style="margin-left:4px">${esc(m.fabric_name)}</strong> ${m.color ? `<span class="tag tag-gray">${esc(m.color)}</span>` : ""}</div>
+              <div class="muted" style="font-size:11.5px;margin-top:2px">${esc(m.warehouse_name)}${m.dye_house_name ? ` · ${esc(m.dye_house_name)}` : ""} · ${esc(m.throw_date)}</div>
+            </div>
+            <div style="text-align:right;white-space:nowrap">
+              <span class="tag ${m.status === "在售" ? "tag-ok" : m.status === "已清空" ? "tag-gray" : "tag-warn"}">${esc(m.status)}</span>
+              <div class="muted" style="font-size:11px;margin-top:2px">余 ${fmtNum(m.stock_meters)}米</div>
+            </div>
+          </button>
+        `).join("")}
+      `;
+    }
+    dd.classList.remove("hidden");
+  } catch (_) {
+    dd.classList.add("hidden");
+  }
+}
+
+window.openLotTraceModal = async function (queryOrId = "", isLotId = false) {
+  closeLotSearchDropdown();
+  const qs = isLotId
+    ? `?lot_id=${encodeURIComponent(String(queryOrId))}`
+    : `?q=${encodeURIComponent(String(queryOrId || "").trim())}`;
+  try {
+    const res = await api("/api/dye-lots/trace" + qs);
+    const sel = res.selected;
+    const matches = res.matches || [];
+    const curQuery = isLotId && sel ? sel.lot.lot_no : (res.query || "");
+    const searchInput = document.getElementById("globalLotSearch");
+    if (searchInput && curQuery) searchInput.value = curQuery;
+
+    // Combine matches & split-lot siblings for quick switching
+    const pillMap = new Map();
+    if (sel && Array.isArray(sel.related_lots)) {
+      sel.related_lots.forEach((r) => pillMap.set(r.id, r));
+    }
+    matches.forEach((m) => {
+      if (!pillMap.has(m.id)) pillMap.set(m.id, m);
+    });
+    const pills = Array.from(pillMap.values());
+
+    const stageTagClass = (stage) => {
+      if (stage === "purchase") return "tag-navy";
+      if (stage === "throw") return "tag-navy";
+      if (stage === "dye_done") return "tag-ok";
+      if (stage === "finish") return "tag-warn";
+      if (stage === "claim") return "tag-danger";
+      if (stage === "sale") return "tag-ok";
+      if (stage === "current") return "tag-navy";
+      return "tag-gray";
+    };
+
+    let contentHtml = "";
+    if (!sel) {
+      contentHtml = `
+        <div style="text-align:center;padding:36px 16px">
+          <div style="font-size:15px;font-weight:600;margin-bottom:6px">${curQuery ? `未找到包含「${esc(curQuery)}」的缸号` : "请输入缸号查询完整流程"}</div>
+          <div class="muted" style="font-size:12.5px">支持输入完整缸号、部分数字或品名/颜色关键词（例如：4032、G2612）</div>
+        </div>
+      `;
+    } else {
+      const lot = sel.lot;
+      const timeline = sel.timeline || [];
+      const rdPreview = formatRollDetailsPreview(lot.roll_details, 6);
+      contentHtml = `
+        ${pills.length > 1 ? `
+          <div class="trace-match-pills">
+            ${pills.map((p) => `
+              <button type="button" class="trace-pill ${p.id === lot.id ? "active" : ""}" onclick="openLotTraceModal(${p.id}, true)">
+                <strong>${esc(p.lot_no)}</strong>
+                <span>${esc(p.status)}</span>
+                <span class="muted">余${fmtNum(p.stock_meters)}米</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+
+        <div class="trace-summary-grid">
+          <div class="trace-summary-card">
+            <div class="trace-summary-label">缸号 / 品名色泽</div>
+            <div class="trace-summary-val"><code>${esc(lot.lot_no)}</code></div>
+            <div class="trace-summary-sub">${esc(lot.fabric_name)}${lot.color ? ` · ${esc(lot.color)}` : ""}</div>
+          </div>
+          <div class="trace-summary-card">
+            <div class="trace-summary-label">当前状态 / 所在仓</div>
+            <div class="trace-summary-val"><span class="tag ${lot.status === "在售" ? "tag-ok" : lot.status === "已清空" ? "tag-gray" : "tag-warn"}">${esc(lot.status)}</span></div>
+            <div class="trace-summary-sub">${esc(lot.warehouse_name)}（${esc(lot.warehouse_type)}）</div>
+          </div>
+          <div class="trace-summary-card">
+            <div class="trace-summary-label">投坯 → 结存 / 已售</div>
+            <div class="trace-summary-val text-navy">余 ${fmtNum(lot.stock_meters)} 米</div>
+            <div class="trace-summary-sub">投坯 ${fmtNum(lot.grey_meters)}米 · 已售 ${fmtNum(lot.sold_meters)}米</div>
+          </div>
+          <div class="trace-summary-card">
+            <div class="trace-summary-label">核算单价 / 总成本</div>
+            <div class="trace-summary-val">¥${Number(lot.unit_cost || 0).toFixed(2)}/米</div>
+            <div class="trace-summary-sub">${rdPreview ? esc(rdPreview) : `总成本 ¥${fmtMoney(lot.total_cost)}`}</div>
+          </div>
+        </div>
+
+        <div style="font-size:12.5px;font-weight:600;color:var(--text-secondary);margin-bottom:10px">
+          全流程词条（共 ${timeline.length} 个节点 · 采购 → 投坯 → 染厂 → 后整 → 调拨 → 销售出库）
+        </div>
+
+        <div class="trace-timeline">
+          ${timeline.map((ev) => {
+            const rdNums = parseRollNumbers(ev.roll_details || "");
+            return `
+              <div class="trace-item">
+                <div class="trace-dot stage-${esc(ev.stage)}"></div>
+                <div class="trace-card stage-${esc(ev.stage)}">
+                  <div class="trace-card-head">
+                    <div class="trace-card-head-left">
+                      <span class="tag ${stageTagClass(ev.stage)}">${esc(ev.badge)}</span>
+                      <span class="trace-card-title">${esc(ev.title)}</span>
+                      ${ev.ref_no ? `<code class="muted" style="font-size:11.5px">${esc(ev.ref_no)}</code>` : ""}
+                    </div>
+                    <span class="trace-card-date">${esc(ev.date || "")}</span>
+                  </div>
+                  ${(ev.metrics || []).length ? `
+                    <div class="trace-metrics">
+                      ${ev.metrics.map((m) => `<div class="trace-chip ${m.alert ? "alert" : ""}"><span>${esc(m.label)}</span>${esc(m.value)}</div>`).join("")}
+                    </div>
+                  ` : ""}
+                  ${rdNums.length ? `
+                    <div class="trace-rolls-box">
+                      <strong>细码（${rdNums.length} 支）：</strong>${esc(rdNums.join("、"))}
+                    </div>
+                  ` : ""}
+                  ${ev.notes ? `<div class="trace-notes">备注：${esc(ev.notes)}</div>` : ""}
+                  ${ev.stage === "sale" && ev.order_id && app.user.role !== "仓管" ? `
+                    <div class="trace-actions">
+                      <button type="button" class="btn btn-xs btn-outline" onclick="openSalePrintPreviewById(${ev.order_id}, true)">打印预览</button>
+                      ${ev.order_status !== "已红冲" ? `<button type="button" class="btn btn-xs btn-outline" onclick="openEditSaleModal(${ev.order_id})">修改销售单</button>` : ""}
+                    </div>
+                  ` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      `;
+    }
+
+    openModal(`
+      <div class="modal-head">
+        <h3>缸号全流程追踪${sel ? ` · <code>${esc(sel.lot.lot_no)}</code>` : ""}</h3>
+        <button class="link-btn" onclick="closeModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <form class="trace-search-bar" onsubmit="event.preventDefault();openLotTraceModal(this.kw.value.trim(), false)">
+          <input type="search" name="kw" value="${esc(curQuery)}" placeholder="输入缸号 / 品名 / 颜色（如 4032、G2612），回车立即查全流程…" autocomplete="off" />
+          <button type="submit" class="btn btn-sm btn-navy">搜索缸号</button>
+        </form>
+        ${contentHtml}
+        <div class="modal-foot" style="margin-top:14px">
+          <span class="muted">快捷键 Cmd/Ctrl + K 可随时在顶部搜索缸号；点击任意拆分子缸标签可切换查看</span>
+          <div><button type="button" class="btn btn-outline" onclick="closeModal()">关闭</button></div>
+        </div>
+      </div>
+    `, "wide");
+  } catch (err) {
+    toast(err.message);
+  }
+};
+
+(function bindGlobalLotSearch() {
+  const input = document.getElementById("globalLotSearch");
+  const btn = document.getElementById("btnGlobalLotSearch");
+  if (!input) return;
+
+  input.addEventListener("focus", () => {
+    if (app.user) fetchLotSearchDropdown(input.value.trim());
+  });
+  input.addEventListener("input", () => {
+    clearTimeout(_lotSearchTimer);
+    _lotSearchTimer = setTimeout(() => {
+      if (app.user) fetchLotSearchDropdown(input.value.trim());
+    }, 160);
+  });
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      openLotTraceModal(input.value.trim(), false);
+    } else if (e.key === "Escape") {
+      closeLotSearchDropdown();
+      input.blur();
+    }
+  });
+  if (btn) {
+    btn.addEventListener("click", () => openLotTraceModal(input.value.trim(), false));
+  }
+  document.addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && app.user) {
+      e.preventDefault();
+      input.focus();
+      input.select();
+    }
+  });
+})();
 
 document.getElementById("btnRefresh").addEventListener("click", async () => {
   closePopovers();

@@ -1918,6 +1918,344 @@ class LedgerHandler(SimpleHTTPRequestHandler):
                 rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
                 return self._send_json({"lots": rows})
 
+            if path == "/api/dye-lots/trace":
+                kw = q("q").strip()
+                lot_id_str = q("lot_id").strip()
+                is_warehouse_role = user["role"] == "仓管"
+
+                if kw:
+                    like_pat = f"%{kw}%"
+                    prefix_pat = f"{kw}%"
+                    matches = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT dl.*, w.name AS warehouse_name, w.type AS warehouse_type
+                            FROM dye_lots dl
+                            JOIN warehouses w ON w.id = dl.warehouse_id
+                            WHERE LOWER(dl.lot_no) LIKE LOWER(?)
+                               OR LOWER(dl.fabric_name) LIKE LOWER(?)
+                               OR LOWER(dl.color) LIKE LOWER(?)
+                            ORDER BY
+                                CASE
+                                    WHEN LOWER(dl.lot_no) = LOWER(?) THEN 0
+                                    WHEN LOWER(dl.lot_no) LIKE LOWER(?) THEN 1
+                                    WHEN LOWER(dl.lot_no) LIKE LOWER(?) THEN 2
+                                    ELSE 3
+                                END,
+                                dl.throw_date DESC, dl.id DESC
+                            LIMIT 30
+                            """,
+                            (like_pat, like_pat, like_pat, kw, prefix_pat, like_pat),
+                        ).fetchall()
+                    ]
+                else:
+                    matches = [
+                        dict(r)
+                        for r in conn.execute(
+                            """
+                            SELECT dl.*, w.name AS warehouse_name, w.type AS warehouse_type
+                            FROM dye_lots dl
+                            JOIN warehouses w ON w.id = dl.warehouse_id
+                            ORDER BY dl.throw_date DESC, dl.id DESC
+                            LIMIT 12
+                            """
+                        ).fetchall()
+                    ]
+
+                selected_lot = None
+                if lot_id_str.isdigit():
+                    r = conn.execute(
+                        """
+                        SELECT dl.*, w.name AS warehouse_name, w.type AS warehouse_type
+                        FROM dye_lots dl
+                        JOIN warehouses w ON w.id = dl.warehouse_id
+                        WHERE dl.id = ?
+                        """,
+                        (int(lot_id_str),),
+                    ).fetchone()
+                    if r:
+                        selected_lot = dict(r)
+                        if not any(m["id"] == selected_lot["id"] for m in matches):
+                            matches.insert(0, selected_lot)
+                elif matches:
+                    selected_lot = matches[0]
+
+                if not selected_lot:
+                    return self._send_json({"query": kw, "matches": [], "selected": None})
+
+                lot = selected_lot
+                lid = lot["id"]
+                lno = lot["lot_no"]
+
+                # Find sibling / split lots sharing the same root lot number
+                root_no = lno.split("-")[0] if lno.count("-") >= 2 else lno
+                related_lots = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT dl.id, dl.lot_no, dl.fabric_name, dl.color, dl.status,
+                               dl.stock_meters, w.name AS warehouse_name
+                        FROM dye_lots dl
+                        JOIN warehouses w ON w.id = dl.warehouse_id
+                        WHERE dl.lot_no = ? OR dl.lot_no LIKE ?
+                        ORDER BY dl.id ASC
+                        """,
+                        (root_no, f"{root_no}-%"),
+                    ).fetchall()
+                ]
+
+                timeline = []
+
+                # 1. Source grey fabric purchase
+                if lot.get("grey_purchase_id"):
+                    gp = conn.execute(
+                        """
+                        SELECT gp.*, w.name AS warehouse_name
+                        FROM grey_purchases gp
+                        LEFT JOIN warehouses w ON w.id = gp.warehouse_id
+                        WHERE gp.id = ?
+                        """,
+                        (lot["grey_purchase_id"],),
+                    ).fetchone()
+                    if gp:
+                        gp = dict(gp)
+                        timeline.append(
+                            {
+                                "stage": "purchase",
+                                "badge": "1. 白坯采购",
+                                "title": f"{gp['supplier_name']} · {gp['fabric_name']}",
+                                "date": gp["date"],
+                                "ref_no": gp["bill_no"],
+                                "metrics": [
+                                    {"label": "采购数量", "value": f"{gp['quantity']} {gp['unit']} ({gp['meters']}米)"},
+                                    {"label": "白坯单价", "value": f"¥{gp['unit_price']:.2f}/{gp['unit']}"},
+                                    {"label": "入库仓", "value": gp.get("warehouse_name") or "主库"},
+                                ],
+                                "notes": gp.get("notes") or "",
+                            }
+                        )
+
+                # 2. Dye house throw
+                throw_metrics = [
+                    {"label": "投坯米数", "value": f"{lot['grey_meters']} 米"},
+                    {"label": "投坯支数", "value": f"{lot['grey_rolls']} 支"},
+                    {"label": "白坯单价", "value": f"¥{lot['grey_unit_cost']:.2f}/米"},
+                    {"label": "白坯成本", "value": f"¥{lot['grey_cost']:.2f}"},
+                ]
+                timeline.append(
+                    {
+                        "stage": "throw",
+                        "badge": "2. 染厂投坯",
+                        "title": f"{lot['dye_house_name'] or '未填染厂'}{(' · ' + lot['dye_process']) if lot.get('dye_process') else ''}",
+                        "date": lot["throw_date"],
+                        "ref_no": lno,
+                        "metrics": throw_metrics,
+                        "notes": lot.get("notes") or "",
+                    }
+                )
+
+                # 3. Dye house finish
+                if float(lot.get("finished_meters") or 0) > 0 or lot.get("dye_finish_date"):
+                    fin_m = float(lot.get("finished_meters") or 0)
+                    loss_r = float(lot.get("loss_rate") or 0)
+                    loss_m = float(lot.get("loss_meters") or 0)
+                    dye_metrics = [
+                        {"label": "染厂产出", "value": f"{fin_m} 米 (≈{round(fin_m / YARD_TO_METER, 1)}码)"},
+                        {"label": "出仓支数", "value": f"{lot.get('finished_rolls') or 0} 支"},
+                        {"label": "染厂损耗", "value": f"{loss_r}% ({'-' if loss_m >= 0 else '+'}{abs(loss_m)}米)", "alert": loss_r >= 10},
+                        {"label": "染费合计", "value": f"¥{round(float(lot.get('dye_fee') or 0) + float(lot.get('dye_extra_fee') or 0), 2):.2f}"},
+                    ]
+                    if float(lot.get("freight_fee") or 0) > 0:
+                        dye_metrics.append({"label": "运费", "value": f"¥{float(lot['freight_fee']):.2f}"})
+                    timeline.append(
+                        {
+                            "stage": "dye_done",
+                            "badge": "3. 染厂完工",
+                            "title": f"{lot['dye_house_name'] or '染厂'}出仓 · {lot['color'] or '本色'}",
+                            "date": lot.get("dye_finish_date") or lot["throw_date"],
+                            "ref_no": lno,
+                            "metrics": dye_metrics,
+                            "notes": "",
+                        }
+                    )
+
+                # 4. Multi-step finishing
+                fin_steps = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT * FROM finishing_steps WHERE dye_lot_id = ? ORDER BY step_no ASC, id ASC",
+                        (lid,),
+                    ).fetchall()
+                ]
+                for st in fin_steps:
+                    is_done = st["status"] == "已完工"
+                    st_metrics = [
+                        {"label": "投入", "value": f"{st['input_meters']} 米"},
+                        {
+                            "label": "产出",
+                            "value": f"{st['output_meters']} 米 ({st['output_qty']}{st['output_unit']})" if is_done else "加工中待完工",
+                        },
+                    ]
+                    if is_done:
+                        st_loss_r = float(st.get("loss_rate") or 0)
+                        st_loss_m = float(st.get("loss_meters") or 0)
+                        st_metrics.append(
+                            {
+                                "label": "本道损耗",
+                                "value": f"{st_loss_r}% ({'-' if st_loss_m >= 0 else '+'}{abs(st_loss_m)}米)",
+                                "alert": st_loss_r >= 5,
+                            }
+                        )
+                        st_metrics.append({"label": "后整费", "value": f"¥{float(st.get('fee') or 0):.2f} (¥{st['unit_price']}/{st['output_unit']})"})
+                    if float(st.get("claim_amount") or 0) > 0:
+                        st_metrics.append({"label": "理赔扣款", "value": f"-¥{float(st['claim_amount']):.2f}", "alert": True})
+                    timeline.append(
+                        {
+                            "stage": "finish",
+                            "badge": f"后整 · 第{st['step_no']}道（{st['status']}）",
+                            "title": f"{st['finish_house_name']}{(' · ' + st['process_name']) if st.get('process_name') else ''}",
+                            "date": st.get("complete_date") or st.get("send_date") or "",
+                            "ref_no": f"第{st['step_no']}道",
+                            "metrics": st_metrics,
+                            "roll_details": (st.get("roll_details") or "").strip(),
+                            "notes": st.get("claim_note") or "",
+                        }
+                    )
+
+                # 5. Lot-level claim if recorded
+                if float(lot.get("claim_amount") or 0) > 0:
+                    timeline.append(
+                        {
+                            "stage": "claim",
+                            "badge": "超耗 / 质量理赔",
+                            "title": f"向 {lot.get('claim_partner') or '加工厂'} 扣款理赔",
+                            "date": lot.get("finish_date") or lot.get("dye_finish_date") or lot["throw_date"],
+                            "ref_no": lno,
+                            "metrics": [{"label": "理赔金额", "value": f"-¥{float(lot['claim_amount']):.2f}", "alert": True}],
+                            "notes": lot.get("claim_note") or "",
+                        }
+                    )
+
+                # 6. Warehouse transfers
+                tr_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT t.*, wf.name AS from_wh, wt.name AS to_wh
+                        FROM transfers t
+                        JOIN warehouses wf ON wf.id = t.from_warehouse_id
+                        JOIN warehouses wt ON wt.id = t.to_warehouse_id
+                        WHERE (t.item_type = '缸货' AND t.ref_id = ?) OR t.ref_no = ?
+                        ORDER BY t.date ASC, t.id ASC
+                        """,
+                        (lid, lno),
+                    ).fetchall()
+                ]
+                for tr in tr_rows:
+                    timeline.append(
+                        {
+                            "stage": "transfer",
+                            "badge": f"调拨 · {tr['transfer_type']}",
+                            "title": f"{tr['from_wh']} → {tr['to_wh']}",
+                            "date": tr["date"],
+                            "ref_no": tr["bill_no"],
+                            "metrics": [
+                                {"label": "调拨数量", "value": f"{tr['meters']} 米"},
+                                {"label": "经办人", "value": tr.get("operator") or "-"},
+                            ],
+                            "notes": tr.get("notes") or "",
+                        }
+                    )
+
+                # 7. Sales shipments consuming this lot
+                sale_rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        """
+                        SELECT si.*, so.bill_no, so.date AS order_date, so.customer_name,
+                               so.salesperson_name, so.status AS order_status, so.notes AS order_notes
+                        FROM sales_items si
+                        JOIN sales_orders so ON so.id = si.order_id
+                        WHERE si.dye_lot_id = ? OR (si.lot_no != '' AND LOWER(si.lot_no) = LOWER(?))
+                        ORDER BY so.date ASC, so.id ASC
+                        """,
+                        (lid, lno),
+                    ).fetchall()
+                ]
+                for sr in sale_rows:
+                    s_metrics = [
+                        {"label": "发货数量", "value": f"{sr['quantity']} {sr['unit']} ({sr['meters']}米)"},
+                    ]
+                    if float(sr.get("rolls") or 0) > 0:
+                        s_metrics.append({"label": "匹数", "value": f"{sr['rolls']} 支"})
+                    if not is_warehouse_role:
+                        s_metrics.append({"label": "单价", "value": f"¥{float(sr['unit_price']):.2f}/{sr['unit']}"})
+                        s_metrics.append({"label": "金额", "value": f"¥{float(sr['amount']):.2f}"})
+                    if sr.get("salesperson_name"):
+                        s_metrics.append({"label": "业务员", "value": sr["salesperson_name"]})
+                    timeline.append(
+                        {
+                            "stage": "sale",
+                            "badge": f"销售出库（{sr['order_status']}）",
+                            "title": f"客户：{sr['customer_name']}",
+                            "date": sr["order_date"],
+                            "ref_no": sr["bill_no"],
+                            "order_id": sr["order_id"],
+                            "order_status": sr["order_status"],
+                            "metrics": s_metrics,
+                            "roll_details": (sr.get("roll_details") or "").strip(),
+                            "notes": sr.get("process_desc") or sr.get("order_notes") or "",
+                        }
+                    )
+
+                # 8. Current inventory status summary node
+                stock_m = float(lot.get("stock_meters") or 0)
+                sold_m = float(lot.get("sold_meters") or 0)
+                cur_metrics = [
+                    {"label": "当前仓库", "value": f"{lot['warehouse_name']} ({lot['warehouse_type']})"},
+                    {"label": "当前结存", "value": f"{stock_m} 米 (≈{round(stock_m / YARD_TO_METER, 1)}码)"},
+                    {"label": "累计已售", "value": f"{sold_m} 米"},
+                    {"label": "综合成本", "value": f"¥{float(lot.get('unit_cost') or 0):.2f}/米 (共¥{float(lot.get('total_cost') or 0):.2f})"},
+                ]
+                timeline.append(
+                    {
+                        "stage": "current",
+                        "badge": f"当前结存 · {lot['status']}",
+                        "title": f"所在仓：{lot['warehouse_name']}",
+                        "date": today_str(),
+                        "ref_no": lno,
+                        "metrics": cur_metrics,
+                        "roll_details": (lot.get("roll_details") or "").strip(),
+                        "notes": "",
+                    }
+                )
+
+                return self._send_json(
+                    {
+                        "query": kw,
+                        "matches": [
+                            {
+                                "id": m["id"],
+                                "lot_no": m["lot_no"],
+                                "fabric_name": m["fabric_name"],
+                                "color": m.get("color") or "",
+                                "status": m["status"],
+                                "warehouse_name": m["warehouse_name"],
+                                "stock_meters": m["stock_meters"],
+                                "throw_date": m["throw_date"],
+                                "dye_house_name": m.get("dye_house_name") or "",
+                            }
+                            for m in matches
+                        ],
+                        "selected": {
+                            "lot": lot,
+                            "related_lots": related_lots,
+                            "timeline": timeline,
+                        },
+                    }
+                )
+
             if path == "/api/finish-steps":
                 rows = [
                     dict(r)
